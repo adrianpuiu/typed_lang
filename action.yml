@@ -1,0 +1,82 @@
+name: mcpcheck
+description: >-
+  Record, replay, conformance-check, or fuzz a local stdio MCP server with mcpcheck.
+  Builds mcpcheck from the checked-out repository with Blood 0.0.25 unless mcpcheck-bin is supplied.
+author: mcpcheck
+inputs:
+  command:
+    description: 'mcpcheck subcommand: wrap, replay, conform, or fuzz'
+    required: true
+  server:
+    description: 'Exact server command line (shell-like quoting supported); passed after --'
+    required: true
+  args:
+    description: 'Additional mcpcheck options before -- (shell-like quoting supported)'
+    required: false
+    default: ''
+  bundle:
+    description: 'Bundle directory for wrap (--out) or replay (--bundle); omit to use the CLI default'
+    required: false
+    default: ''
+  junit:
+    description: 'Path to write JUnit XML (replay, conform, fuzz)'
+    required: false
+    default: ''
+  sarif:
+    description: 'Path to write SARIF 2.1.0 JSON (replay, conform, fuzz)'
+    required: false
+    default: ''
+  mcpcheck-bin:
+    description: 'Prebuilt mcpcheck binary; built from source when empty'
+    required: false
+    default: ''
+  blood-version:
+    description: 'Blood toolchain version used when building from source'
+    required: false
+    default: '0.0.25'
+  artifact-name:
+    description: 'Artifact name prefix for uploaded JUnit and SARIF reports'
+    required: false
+    default: 'mcpcheck-reports'
+outputs:
+  exit-code:
+    description: 'mcpcheck exit code (0 pass, 1 finding, 2 harness)'
+    value: ${{ steps.run.outputs.exit-code }}
+  junit:
+    description: 'JUnit report path that was written (if requested)'
+    value: ${{ steps.run.outputs.junit }}
+  sarif:
+    description: 'SARIF report path that was written (if requested)'
+    value: ${{ steps.run.outputs.sarif }}
+runs:
+  using: composite
+  steps:
+    - name: Run mcpcheck
+      id: run
+      shell: bash
+      env:
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_SERVER: ${{ inputs.server }}
+        INPUT_ARGS: ${{ inputs.args }}
+        INPUT_BUNDLE: ${{ inputs.bundle }}
+        INPUT_JUNIT: ${{ inputs.junit }}
+        INPUT_SARIF: ${{ inputs.sarif }}
+        INPUT_MCPCHECK_BIN: ${{ inputs.mcpcheck-bin }}
+        INPUT_BLOOD_VERSION: ${{ inputs.blood-version }}
+      run: bash "${{ github.action_path }}/mcpcheck/scripts/action-run.sh"
+
+    - name: Upload JUnit report
+      if: always() && inputs.junit != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.artifact-name }}-junit
+        path: ${{ inputs.junit }}
+        if-no-files-found: ignore
+
+    - name: Upload SARIF report
+      if: always() && inputs.sarif != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.artifact-name }}-sarif
+        path: ${{ inputs.sarif }}
+        if-no-files-found: ignore

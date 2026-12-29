@@ -1,0 +1,194 @@
+namespace mcpcheck
+
+priv fn sample_frames() -> Vec<BundleFrame> {
+    let fs: Vec<BundleFrame> = Vec.new()
+    let raw1 = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1}\n")
+    fs.push(BundleFrame { seq: 0u64, dir: .C2S, offset_ns: 10u64, raw: raw1, overlong: false })
+    let raw2: Vec<u8> = Vec.new()
+    raw2.push_bytes([0x7Bu8, 0x22u8, 0xFFu8, 0x22u8, 0x7Du8, 0x0Du8, 0x0Au8])
+    fs.push(BundleFrame { seq: 1u64, dir: .S2C, offset_ns: 20u64, raw: raw2, overlong: false })
+    fs
+}
+
+priv fn sample_server() -> ServerInfo {
+    ServerInfo { argv: ["mock", "--flag"], cwd: "/work", protocol_version: .Some("2025-11-25") }
+}
+
+priv fn sample_exit() -> ExitInfo {
+    ExitInfo { kind: .Code, value: 0u64 }
+}
+
+priv fn manifest_decode_fails(text: str) -> bool {
+    try {
+        let _ = decode_manifest(text)?
+        false
+    } catch {
+        BundleError { .. } => true,
+    }
+}
+
+priv fn frames_decode_fails(text: str) -> bool {
+    try {
+        let _ = decode_frames_jsonl(text)?
+        false
+    } catch {
+        BundleError { .. } => true,
+    }
+}
+
+priv fn manifest_validate_fails(m: Manifest) -> bool {
+    try {
+        validate_manifest(m)?
+        false
+    } catch {
+        BundleError { .. } => true,
+    }
+}
+
+test "bundle sha256 matches known vector" {
+    assert sha256_hex(std.bytes.of_str("abc").view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "bundle manifest encode decode roundtrip preserves fields" {
+    let frames = sample_frames()
+    let m = build_manifest(sample_server(), 1234u64, sample_exit(), false, frames.view_of(), 14u64)
+    let encoded = encode_manifest(m)
+    let dec = decode_manifest(encoded)?
+    assert dec.format == 1u64
+    assert dec.tool == "mcpcheck"
+    assert dec.tool_version == "0.1.0"
+    assert dec.created_unix == 1234u64
+    assert dec.frame_count == 2u64
+    assert dec.transcript_sha256 == m.transcript_sha256
+    assert dec.stderr_bytes == 14u64
+    assert dec.server.argv.len() == 2u64
+    assert dec.server.argv[0] == "mock"
+    assert dec.server.argv[1] == "--flag"
+    assert dec.server.cwd == "/work"
+    assert dec.server.protocol_version == .Some("2025-11-25")
+    assert dec.exit.kind is .Code
+    assert dec.exit.value == 0u64
+    assert !dec.incomplete
+}
+
+test "bundle manifest keeps null protocol and all exit kinds" {
+    let frames = sample_frames()
+    let srv = ServerInfo { argv: ["x"], cwd: "", protocol_version: .None }
+    let m = build_manifest(srv, 99u64, ExitInfo { kind: .Signal, value: 9u64 }, true, frames.view_of(), 0u64)
+    let dec = decode_manifest(encode_manifest(m))?
+    assert dec.server.protocol_version is .None
+    assert dec.exit.kind is .Signal
+    assert dec.exit.value == 9u64
+    assert dec.incomplete
+    let kinds: Vec<ExitKind> = Vec.new()
+    kinds.push(.Code)
+    kinds.push(.Signal)
+    kinds.push(.Unknown)
+    kinds.push(.NotReaped)
+    for k in kinds {
+        let mm = build_manifest(srv.clone(), 1u64, ExitInfo { kind: k, value: 3u64 }, false, frames.view_of(), 0u64)
+        assert decode_manifest(encode_manifest(mm))?.exit.kind == k
+    }
+}
+
+test "bundle manifest output contains no environment values" {
+    let frames = sample_frames()
+    let m = build_manifest(sample_server(), 1u64, sample_exit(), false, frames.view_of(), 0u64)
+    let text = encode_manifest(m)
+    assert !text.contains("\"env\"")
+    assert text.contains("\"argv\":[\"mock\",\"--flag\"]")
+    assert text.contains("\"transcript_sha256\"")
+}
+
+test "bundle manifest rejects malformed or mistyped JSON" {
+    assert manifest_decode_fails("not json")
+    assert manifest_decode_fails("{}")
+    let frames = sample_frames()
+    let m = build_manifest(sample_server(), 1u64, sample_exit(), false, frames.view_of(), 0u64)
+    let good = encode_manifest(m)
+    assert manifest_decode_fails(good.replace("\"kind\":\"code\"", "\"kind\":\"bogus\""))
+    assert manifest_decode_fails(good.replace("[\"mock\",\"--flag\"]", "[1,2]"))
+    assert manifest_decode_fails(good.replace("\"protocol_version\":\"2025-11-25\"", "\"protocol_version\":1"))
+    assert manifest_decode_fails(good.replace("\"frame_count\":2", "\"frame_count\":\"two\""))
+    assert manifest_decode_fails(good.replace("\"incomplete\":false", "\"incomplete\":0"))
+}
+
+test "bundle validate_manifest rejects unsupported format and bad tool" {
+    let frames = sample_frames()
+    let good = build_manifest(sample_server(), 1u64, sample_exit(), false, frames.view_of(), 0u64)
+    assert !manifest_validate_fails(good)
+    let bad_format = good
+    bad_format.format = 2u64
+    assert manifest_validate_fails(bad_format)
+    let bad_tool = good
+    bad_tool.tool = "other"
+    assert manifest_validate_fails(bad_tool)
+    let bad_sha = good
+    bad_sha.transcript_sha256 = "short"
+    assert manifest_validate_fails(bad_sha)
+}
+
+test "bundle frame jsonl roundtrip preserves raw bytes and flags" {
+    let frames = sample_frames()
+    let jsonl = encode_frames_jsonl(frames.view_of())
+    let decoded = decode_frames_jsonl(jsonl)?
+    assert decoded.len() == 2u64
+    assert decoded[0].seq == 0u64
+    assert decoded[0].dir is .C2S
+    assert decoded[0].offset_ns == 10u64
+    assert !decoded[0].overlong
+    assert decoded[0].raw == std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1}\n")
+    assert decoded[1].seq == 1u64
+    assert decoded[1].dir is .S2C
+    assert decoded[1].offset_ns == 20u64
+    assert decoded[1].raw.len() == 7u64
+    assert decoded[1].raw[2] == 0xFFu8
+    assert decoded[1].raw[5] == 0x0Du8
+    assert decoded[1].raw[6] == 0x0Au8
+
+    let over: Vec<BundleFrame> = Vec.new()
+    over.push(BundleFrame { seq: 0u64, dir: .S2C, offset_ns: 5u64, raw: Vec.new(), overlong: true })
+    let od = decode_frames_jsonl(encode_frames_jsonl(over.view_of()))?
+    assert od.len() == 1u64
+    assert od[0].overlong
+    assert od[0].raw.len() == 0u64
+}
+
+test "bundle build_manifest hashes frames.jsonl and records counts" {
+    let frames = sample_frames()
+    let jsonl = encode_frames_jsonl(frames.view_of())
+    let raw: [u8] = jsonl
+    let want = sha256_hex(raw)
+    let m = build_manifest(sample_server(), 7u64, sample_exit(), false, frames.view_of(), 14u64)
+    assert m.transcript_sha256 == want
+    assert m.frame_count == 2u64
+    assert m.stderr_bytes == 14u64
+    assert m.created_unix == 7u64
+}
+
+test "bundle frames reject non-monotonic sequence and blank lines" {
+    let raw = std.bytes.of_str("a\n")
+    let b64 = std.enc.base64_str(raw.view_of(), .Standard)
+    let sha = sha256_hex(raw.view_of())
+    let l0 = "{\"seq\":0,\"dir\":\"c2s\",\"offset_ns\":0,\"bytes_b64\":\"$b64\",\"overlong\":false,\"sha256\":\"$sha\"}"
+    let l1 = "{\"seq\":1,\"dir\":\"s2c\",\"offset_ns\":0,\"bytes_b64\":\"$b64\",\"overlong\":false,\"sha256\":\"$sha\"}"
+    assert decode_frames_jsonl("$l0\n$l1\n")?.len() == 2u64
+    assert frames_decode_fails("$l0\n$l0\n")
+    assert frames_decode_fails("$l1\n$l0\n")
+    assert frames_decode_fails("$l0\n\n")
+    assert decode_frames_jsonl(l0)?.len() == 1u64
+}
+
+test "bundle frames reject malformed shape base64 and hash" {
+    let raw = std.bytes.of_str("a\n")
+    let b64 = std.enc.base64_str(raw.view_of(), .Standard)
+    let sha = sha256_hex(raw.view_of())
+    let good = "{\"seq\":0,\"dir\":\"c2s\",\"offset_ns\":0,\"bytes_b64\":\"$b64\",\"overlong\":false,\"sha256\":\"$sha\"}\n"
+    assert frames_decode_fails("{\"seq\":0")
+    assert frames_decode_fails("{\"seq\":0}\n")
+    assert frames_decode_fails(good.replace("\"c2s\"", "\"sideways\""))
+    assert frames_decode_fails(good.replace("\"bytes_b64\":\"$b64\"", "\"bytes_b64\":\"!!!!\""))
+    assert frames_decode_fails(good.replace("\"sha256\":\"$sha\"", "\"sha256\":\"deadbeef\""))
+    assert frames_decode_fails(good.replace("\"overlong\":false", "\"overlong\":1"))
+    assert frames_decode_fails(good.replace("\"offset_ns\":0", "\"offset_ns\":-1"))
+}

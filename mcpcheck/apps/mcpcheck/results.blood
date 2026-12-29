@@ -1,0 +1,147 @@
+namespace mcpcheck
+
+pub const EXIT_OK: u8 = 0u8
+pub const EXIT_FINDING: u8 = 1u8
+pub const EXIT_HARNESS: u8 = 2u8
+
+@derive(Copy, Eq, Show)
+pub enum Status {
+    Pass
+    Fail
+    Skip
+}
+
+@derive(Copy, Eq, Show)
+pub enum FailureClass {
+    None
+    FrameMismatch
+    Timeout
+    UnexpectedExit
+    UnexpectedFrame
+    ExitStatusMismatch
+    MalformedBundle
+    CheckFailed
+    HarnessError
+    Crash
+    MalformedResponse
+    InternalError
+    SchemaRejection
+    MalformedToolResult
+    ProtocolViolation
+}
+
+pub fn FailureClass.to_str(c: FailureClass) -> str {
+    match c {
+        .None => "none",
+        .FrameMismatch => "frame-mismatch",
+        .Timeout => "timeout",
+        .UnexpectedExit => "unexpected-exit",
+        .UnexpectedFrame => "unexpected-frame",
+        .ExitStatusMismatch => "exit-status-mismatch",
+        .MalformedBundle => "malformed-bundle",
+        .CheckFailed => "check-failed",
+        .HarnessError => "harness-error",
+        .Crash => "crash",
+        .MalformedResponse => "malformed-response",
+        .InternalError => "internal-error",
+        .SchemaRejection => "schema-rejection",
+        .MalformedToolResult => "malformed-tool-result",
+        .ProtocolViolation => "protocol-violation",
+    }
+}
+
+pub struct Result {
+    pub suite: str
+    pub id: str
+    pub protocol_version: str
+    pub status: Status
+    pub duration_ms: u64
+    pub message: str
+    pub details: str
+    pub failure_class: str
+}
+
+pub fn Result.pass(suite: str, id: str, protocol_version: str, duration_ms: u64) -> Result {
+    Result {
+        suite: suite.clone(),
+        id: id.clone(),
+        protocol_version: protocol_version.clone(),
+        status: .Pass,
+        duration_ms,
+        message: "",
+        details: "",
+        failure_class: FailureClass.None.to_str(),
+    }
+}
+
+pub fn Result.fail(
+    suite: str,
+    id: str,
+    protocol_version: str,
+    duration_ms: u64,
+    class: FailureClass,
+    message: str,
+    details: str,
+) -> Result {
+    Result {
+        suite: suite.clone(),
+        id: id.clone(),
+        protocol_version: protocol_version.clone(),
+        status: .Fail,
+        duration_ms,
+        message: message.clone(),
+        details: details.clone(),
+        failure_class: class.to_str(),
+    }
+}
+
+pub fn Result.skip(suite: str, id: str, protocol_version: str) -> Result {
+    Result {
+        suite: suite.clone(),
+        id: id.clone(),
+        protocol_version: protocol_version.clone(),
+        status: .Skip,
+        duration_ms: 0u64,
+        message: "",
+        details: "",
+        failure_class: FailureClass.None.to_str(),
+    }
+}
+
+pub struct Summary {
+    pub tests: u64
+    pub failures: u64
+    pub skipped: u64
+    pub duration_ms: u64
+}
+
+pub fn summarize(results: [Result]) -> Summary {
+    let tests: u64 = 0u64
+    let failures: u64 = 0u64
+    let skipped: u64 = 0u64
+    let duration_ms: u64 = 0u64
+    for r in results {
+        tests += 1u64
+        duration_ms += r.duration_ms
+        match r.status {
+            .Fail => failures += 1u64,
+            .Skip => skipped += 1u64,
+            .Pass => (),
+        }
+    }
+    Summary { tests, failures, skipped, duration_ms }
+}
+
+pub fn exit_code(results: [Result]) -> u8 {
+    let s = summarize(results)
+    if s.failures > 0u64 { EXIT_FINDING } else { EXIT_OK }
+}
+
+pub fn full_duration_ms(results: [Result]) -> u64 {
+    summarize(results).duration_ms
+}
+
+/// One-line human summary of a run, for stdout.
+pub fn summary_line(s: Summary) -> str {
+    "tests: ${s.tests}, failures: ${s.failures}, skipped: ${s.skipped}\n"
+}

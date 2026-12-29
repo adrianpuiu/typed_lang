@@ -1,0 +1,452 @@
+namespace mcpcheck
+
+/// Harness/configuration error while fuzzing (bad replay token, server spawn failure):
+/// the CLI maps this to exit code 2.
+pub struct FuzzRunError {
+    pub message: str
+}
+
+priv struct Finding {
+    class: FailureClass
+    message: str
+}
+
+priv enum LineResult {
+    Line(str)
+    Failed(Finding)
+}
+
+priv struct FuzzSession {
+    priv t: Transport
+    priv tools: Vec<ToolSchema>
+}
+
+priv enum SetupOutcome {
+    Ready(FuzzSession)
+    Failed(Finding)
+}
+
+priv fn line_text_fuzz(ev: WireEvent) -> str {
+    let body: [u8] = json_body(ev.raw.view_of())
+    let owned: Vec<u8> = Vec.new()
+    owned.push_bytes(body)
+    std.bytes.Bytes.from_vec(move owned).into_str_lossy()
+}
+
+priv fn read_line_result(mut t: Transport, timeout_ms: u64) -> LineResult needs { std.sys.Process } {
+    let outcome: EventOutcome = try {
+        t.next_event(timeout_ms)?
+    } catch {
+        e => return .Failed(Finding { class: .Crash, message: "transport read failed: ${io_error_text(e)}" }),
+    }
+    match outcome {
+        .Event(ev) => .Line(line_text_fuzz(ev)),
+        .TimedOut => .Failed(Finding { class: .Timeout, message: "no response before the ${timeout_ms} ms deadline" }),
+        .Eof => .Failed(Finding { class: .Crash, message: "server closed stdout before responding" }),
+    }
+}
+
+priv fn send_request_line(mut t: Transport, req: str) -> Option<Finding> needs { std.sys.Process } {
+    let bytes: [u8] = req
+    let err: Option<std.sys.IoError> = try {
+        t.write_client(bytes)?
+        Option<std.sys.IoError>.None
+    } catch {
+        e => Option<std.sys.IoError>.Some(e),
+    }
+    match err {
+        .None => .None,
+        .Some(e) => .Some(Finding { class: .Crash, message: "request write failed: ${io_error_text(e)}" }),
+    }
+}
+
+priv fn setup_session(
+    protocol: mcp.Version,
+    server: ServerInfo,
+    timeout_ms: u64,
+) -> SetupOutcome needs { std.sys.Process } fails { FuzzRunError } {
+    let t: Transport = try {
+        Transport.spawn(server.argv.view_of(), server.cwd, mcp.DEFAULT_MAX_MESSAGE_BYTES, DEFAULT_STDERR_CAPTURE_BYTES)?
+    } catch {
+        e => fail FuzzRunError { message: io_error_text(e) },
+    }
+    let handshake: bool = protocol.era() is .Handshake
+    if handshake {
+        match send_request_line(mut t, initialize_request(protocol, 1i64)) {
+            .Some(f) => {
+                t.abort()
+                return .Failed(f)
+            },
+            .None => (),
+        }
+        let line: str = match read_line_result(mut t, timeout_ms) {
+            .Line(text) => text,
+            .Failed(f) => {
+                t.abort()
+                return .Failed(f)
+            },
+        }
+        let v: std.json.Value = match parse_response_object(line) {
+            .Some(v) => v,
+            .None => {
+                t.abort()
+                return .Failed(Finding { class: .MalformedResponse, message: "initialize response is not a JSON object" })
+            },
+        }
+        if !response_jsonrpc_ok(v) || !response_id_strict(v, 1i64) || response_result(v) is .None {
+            t.abort()
+            return .Failed(Finding { class: .MalformedResponse, message: "initialize response is malformed" })
+        }
+        match send_request_line(mut t, initialized_notification()) {
+            .Some(f) => {
+                t.abort()
+                return .Failed(f)
+            },
+            .None => (),
+        }
+    }
+    let list_id: i64 = if handshake { 2i64 } else { 1i64 }
+    let list_req: str = if handshake {
+        tools_list_request(list_id)
+    } else {
+        modern_tools_list_request(list_id)
+    }
+    match send_request_line(mut t, list_req) {
+        .Some(f) => {
+            t.abort()
+            return .Failed(f)
+        },
+        .None => (),
+    }
+    let list_line: str = match read_line_result(mut t, timeout_ms) {
+        .Line(text) => text,
+        .Failed(f) => {
+            t.abort()
+            return .Failed(f)
+        },
+    }
+    let list_v: std.json.Value = match parse_response_object(list_line) {
+        .Some(v) => v,
+        .None => {
+            t.abort()
+            return .Failed(Finding { class: .MalformedResponse, message: "tools/list response is not a JSON object" })
+        },
+    }
+    if !response_jsonrpc_ok(list_v) || !response_id_strict(list_v, list_id) {
+        t.abort()
+        return .Failed(Finding { class: .MalformedResponse, message: "tools/list response has wrong jsonrpc or id" })
+    }
+    let tools: Vec<ToolSchema> = try {
+        parse_tool_schemas(list_line)?
+    } catch {
+        SchemaError { message } => {
+            t.abort()
+            return .Failed(Finding { class: .MalformedResponse, message: "tools/list: $message" })
+        },
+    }
+    .Ready(FuzzSession { t, tools })
+}
+
+priv fn execute_calls(
+    mut t: Transport,
+    calls: [CallPlan],
+    protocol: mcp.Version,
+    timeout_ms: u64,
+) -> Option<Finding> needs { std.sys.Process } {
+    let handshake: bool = protocol.era() is .Handshake
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let id: i64 = 100i64 + i.to_i64()
+        let req_opt: Option<str> = if handshake {
+            try {
+                Option<str>.Some(tools_call_request(id, call.tool_name, .Some(call.arguments_json.clone()))?)
+            } catch {
+                std.json.Bad { .. } => Option<str>.None,
+            }
+        } else {
+            try {
+                Option<str>.Some(modern_tools_call_request(id, call.tool_name, call.arguments_json.clone())?)
+            } catch {
+                std.json.Bad { .. } => Option<str>.None,
+            }
+        }
+        let req: str = match req_opt {
+            .Some(r) => r,
+            .None => return .Some(Finding { class: .ProtocolViolation, message: "generated arguments were not valid JSON" }),
+        }
+        match send_request_line(mut t, req) {
+            .Some(f) => return .Some(f),
+            .None => (),
+        }
+        let notifications: u64 = 0u64
+        let v: std.json.Value = loop {
+            let line: str = match read_line_result(mut t, timeout_ms) {
+                .Line(text) => text,
+                .Failed(f) => return .Some(f),
+            }
+            let candidate: std.json.Value = match parse_response_object(line) {
+                .Some(obj) => obj,
+                .None => return .Some(Finding { class: .MalformedResponse, message: "response line is not a JSON object" }),
+            }
+            if !response_jsonrpc_ok(candidate) {
+                return .Some(Finding { class: .MalformedResponse, message: "response jsonrpc is not 2.0" })
+            }
+            if response_id_strict(candidate, id) {
+                break candidate
+            }
+            let has_method: bool = match candidate.get_view("method") {
+                .Some(mv) => mv is .Str { .. },
+                .None => false,
+            }
+            let id_absent_or_null: bool = match candidate.get_view("id") {
+                .None => true,
+                .Some(iv) => iv is .Null,
+            }
+            if has_method && id_absent_or_null {
+                notifications += 1u64
+                if notifications > 64u64 {
+                    return .Some(Finding { class: .MalformedResponse, message: "too many notifications before the response" })
+                }
+                continue
+            }
+            return .Some(Finding { class: .MalformedResponse, message: "response id does not match request id ${id}" })
+        }
+        match response_error_code(v) {
+            .Some(code) => {
+                let internal: i64 = jsonrpc.ERR_INTERNAL_ERROR.to_i64()
+                if code == internal {
+                    return .Some(Finding { class: .InternalError, message: "server returned internal error -32603" })
+                }
+                let invalid: i64 = jsonrpc.ERR_INVALID_PARAMS.to_i64()
+                if code == invalid {
+                    if call.mode != DrawMode.Invalid && !call.influenced_by_unsupported {
+                        return .Some(Finding { class: .SchemaRejection, message: "schema-valid call ${call.tool_name} (${call.mode.to_str()}) rejected with -32602" })
+                    }
+                    continue
+                }
+                return .Some(Finding { class: .ProtocolViolation, message: "unexpected error code ${code} for ${call.tool_name} (${call.mode.to_str()})" })
+            },
+            .None => (),
+        }
+        let result_v: std.json.Value = match response_result(v) {
+            .Some(r) => r,
+            .None => return .Some(Finding { class: .MalformedResponse, message: "response has neither result nor error" }),
+        };
+        if !(result_v is .Object { .. }) {
+            return .Some(Finding { class: .MalformedToolResult, message: "tool result is not an object" })
+        }
+        let is_error: bool = false
+        match result_v.get_view("isError") {
+            .Some(iv) => match iv {
+                .Bool { value } => {
+                    if value {
+                        is_error = true
+                    }
+                },
+                _ => (),
+            },
+            .None => (),
+        }
+        if is_error {
+            continue
+        }
+        let has_content: bool = match result_v.get_view("content") {
+            .Some(cv) => cv is .List { .. },
+            .None => false,
+        }
+        let has_structured: bool = match result_v.get_view("structuredContent") {
+            .Some(sv) => sv is .Object { .. },
+            .None => false,
+        }
+        if !has_content && !has_structured {
+            return .Some(Finding { class: .MalformedToolResult, message: "tool result lacks content array and structuredContent object" })
+        }
+    }
+    .None
+}
+
+/// Runs one candidate tape in a fresh child: setup, draw call plans with the provided tool
+/// list, execute them, and return the first finding (if any). `candidate` receives the marked
+/// call spans from `draw_trial` for accepted shrinks.
+priv fn run_candidate(
+    protocol: mcp.Version,
+    server: ServerInfo,
+    timeout_ms: u64,
+    mut candidate: std.Tape,
+    tools: [ToolSchema],
+    max_calls: u64,
+) -> Option<Finding> needs { std.sys.Process } fails { FuzzRunError } {
+    let plan: TrialPlan = draw_trial(mut candidate, tools, max_calls)
+    match setup_session(protocol, server, timeout_ms)? {
+        .Failed(f) => .Some(f),
+        .Ready(session) => {
+            let FuzzSession { t, tools: _child_tools } = session
+            let finding: Option<Finding> = execute_calls(mut t, plan.calls.view_of(), protocol, timeout_ms)
+            t.abort()
+            finding
+        },
+    }
+}
+
+priv fn elapsed_ms(start_ns: u64) -> u64 {
+    let now: u64 = std.perf.now_ns()
+    if now > start_ns {
+        (now - start_ns) / 1_000_000u64
+    } else {
+        0u64
+    }
+}
+
+/// Runs a fuzz campaign (or one replay token) against `server`. Returns one `Result`:
+/// pass when no finding occurs (with the executed case count in `message`), or the first
+/// finding with its class, witness token, shrink stats, and bounded details.
+pub fn run_fuzz(
+    seed: u64,
+    cases: u64,
+    time_box_ms: u64,
+    max_calls: u64,
+    protocol: mcp.Version,
+    server: ServerInfo,
+    timeout_ms: u64,
+    shrink_steps: u64,
+    replay: Option<str>,
+) -> Result needs { std.sys.Process } fails { FuzzRunError } {
+    let start_ns: u64 = std.perf.now_ns()
+    let proto: str = protocol.to_str()
+    match replay {
+        .Some(token) => {
+            let decoded: std.tape.Replay = try {
+                decode_replay_token(token)?
+            } catch {
+                std.Malformed { .. } => fail FuzzRunError { message: "malformed replay token" },
+                std.Overflow {} => fail FuzzRunError { message: "replay token exceeds draw limit" },
+            }
+            let session: SetupOutcome = setup_session(protocol, server, timeout_ms)?
+            match session {
+                .Failed(f) => {
+                    let duration: u64 = elapsed_ms(start_ns)
+                    return Result.fail("fuzz", "fuzz", proto, duration, f.class, f.message.clone(), f.message)
+                },
+                .Ready(sess) => {
+                    let FuzzSession { t, tools } = sess
+                    let tape: std.Tape = std.Tape.replaying_strict(decoded.draws.clone())
+                    let plan: TrialPlan = draw_trial(mut tape, tools.view_of(), max_calls)
+                    let finding: Option<Finding> = execute_calls(mut t, plan.calls.view_of(), protocol, timeout_ms)
+                    t.abort()
+                    let duration: u64 = elapsed_ms(start_ns)
+                    match finding {
+                        .Some(f) => {
+                            let details: str = "replay token: ${token}\n"
+                            Result.fail("fuzz", "fuzz", proto, duration, f.class, "replay finding: ${f.message}", details)
+                        },
+                        .None => {
+                            Result {
+                                suite: "fuzz".clone(),
+                                id: "fuzz".clone(),
+                                protocol_version: proto.clone(),
+                                status: .Pass,
+                                duration_ms: duration,
+                                message: "replay: no finding reproduced".clone(),
+                                details: token.clone(),
+                                failure_class: FailureClass.None.to_str(),
+                            }
+                        },
+                    }
+                },
+            }
+        },
+        .None => {
+            let executed: u64 = 0u64
+            for case_index in 0..cases {
+                if time_box_ms > 0u64 && elapsed_ms(start_ns) >= time_box_ms {
+                    break
+                }
+                let session_outcome: SetupOutcome = setup_session(protocol, server, timeout_ms)?
+                let session: FuzzSession = match session_outcome {
+                    .Failed(f) => {
+                        let duration: u64 = elapsed_ms(start_ns)
+                        return Result.fail("fuzz", "fuzz", proto, duration, f.class, "setup finding: ${f.message}", f.message)
+                    },
+                    .Ready(s) => s,
+                }
+                let FuzzSession { t, tools } = session
+                if tools.len() == 0u64 {
+                    t.abort()
+                    let duration: u64 = elapsed_ms(start_ns)
+                    return Result {
+                        suite: "fuzz".clone(),
+                        id: "fuzz".clone(),
+                        protocol_version: proto.clone(),
+                        status: .Pass,
+                        duration_ms: duration,
+                        message: "zero tools: no calls drawn".clone(),
+                        details: "".clone(),
+                        failure_class: FailureClass.None.to_str(),
+                    }
+                }
+                let case_seed: u64 = seed + case_index
+                let tape: std.Tape = std.tape.fresh(case_seed)
+                let plan: TrialPlan = draw_trial(mut tape, tools.view_of(), max_calls)
+                let finding: Option<Finding> = execute_calls(mut t, plan.calls.view_of(), protocol, timeout_ms)
+                t.abort()
+                if finding is .None {
+                    executed += 1u64
+                    continue
+                }
+                let f: Finding = match finding {
+                    .Some(v) => v,
+                    .None => Finding { class: .ProtocolViolation, message: "missing finding" },
+                }
+                let best_draws: Vec<u64> = Vec.new()
+                let steps: u64 = 0u64
+                let accepted: u64 = 0u64
+                let exhausted: bool = false
+                if shrink_steps == 0u64 {
+                    best_draws = tape.used_draws()
+                    exhausted = true
+                } else {
+                    let driver = ShrinkDriver.new(move tape, shrink_steps)
+                    loop {
+                        match driver.next() {
+                            .None => break,
+                            .Some(cand_tape) => {
+                                let candidate = cand_tape
+                                let cand_failure: Option<Finding> = run_candidate(protocol, server, timeout_ms, mut candidate, tools.view_of(), max_calls)?
+                                match cand_failure {
+                                    .Some(f2) => {
+                                        if f2.class == f.class {
+                                            let _ = driver.accept(move candidate)
+                                        } else {
+                                            driver.reject()
+                                        }
+                                    },
+                                    .None => driver.reject(),
+                                }
+                            },
+                        }
+                    }
+                    let shrunk: ShrinkResult = driver.finish()
+                    best_draws = shrunk.draws
+                    steps = shrunk.steps
+                    accepted = shrunk.accepted
+                    exhausted = shrunk.exhausted
+                }
+                let token: str = replay_token_for(case_seed, best_draws.clone())
+                let details: str = "witness token: ${token}\ndraws: ${best_draws.len()}\nsteps: ${steps}\naccepted: ${accepted}\nexhausted: ${exhausted}\n"
+                let duration: u64 = elapsed_ms(start_ns)
+                return Result.fail("fuzz", "fuzz", proto, duration, f.class, "fuzz finding: ${f.message}; witness ${token}", details)
+            }
+            let duration: u64 = elapsed_ms(start_ns)
+            Result {
+                suite: "fuzz".clone(),
+                id: "fuzz".clone(),
+                protocol_version: proto,
+                status: .Pass,
+                duration_ms: duration,
+                message: "executed ${executed} cases".clone(),
+                details: "".clone(),
+                failure_class: FailureClass.None.to_str(),
+            }
+        },
+    }
+}

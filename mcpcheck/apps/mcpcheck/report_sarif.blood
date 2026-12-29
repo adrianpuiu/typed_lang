@@ -1,0 +1,115 @@
+namespace mcpcheck
+
+/// SARIF 2.1.0 emitter over run results. Deterministic: the rule table and result order are
+/// fixed, passing/skipped results are omitted, and messages are bounded.
+pub fn sarif_report(results: [Result], tool_version: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("version", "2.1.0")
+    w.field_str("$$schema", "https://json.schemastore.org/sarif-2.1.0.json")
+    w.key("runs")
+    w.begin_array()
+    w.begin_object()
+    w.key("tool")
+    w.begin_object()
+    w.key("driver")
+    w.begin_object()
+    w.field_str("name", "mcpcheck")
+    w.field_str("version", tool_version)
+    w.key("rules")
+    w.begin_array()
+    emit_rule(mut w, "replay/frame-mismatch", "Replay frame bytes differ from the recorded transcript")
+    emit_rule(mut w, "replay/timeout", "Replay stopped at a deadline before the expected frame")
+    emit_rule(mut w, "replay/unexpected-exit", "Server exited before the expected replay frames arrived")
+    emit_rule(mut w, "replay/unexpected-frame", "Server emitted an unexpected frame outside the recorded transcript")
+    emit_rule(mut w, "replay/exit-status-mismatch", "Server exit status differed from the recorded exit status")
+    emit_rule(mut w, "conform/check-failed", "A protocol conformance check failed")
+    emit_rule(mut w, "fuzz/crash", "Server crashed or closed stdout during a fuzz trial")
+    emit_rule(mut w, "fuzz/timeout", "A fuzz call did not answer before the deadline")
+    emit_rule(mut w, "fuzz/protocol-violation", "A fuzz response violated the JSON-RPC/MCP protocol")
+    emit_rule(mut w, "fuzz/schema-rejection", "A schema-valid fuzz call was rejected with invalid params")
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.key("results")
+    w.begin_array()
+    for r in results {
+        if r.status is .Fail {
+            emit_result(mut w, r)
+        }
+    }
+    w.end_array()
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn emit_rule(mut w: std.json.Writer, id: str, description: str) {
+    w.begin_object()
+    w.field_str("id", id)
+    w.key("shortDescription")
+    w.begin_object()
+    w.field_str("text", description)
+    w.end_object()
+    w.end_object()
+}
+
+priv fn rule_id_for(r: Result) -> str {
+    if r.suite == "conform" || r.failure_class == "check-failed" {
+        return "conform/check-failed".clone()
+    }
+    if r.suite == "fuzz" {
+        if r.failure_class == "crash" {
+            return "fuzz/crash".clone()
+        }
+        if r.failure_class == "timeout" {
+            return "fuzz/timeout".clone()
+        }
+        if r.failure_class == "schema-rejection" {
+            return "fuzz/schema-rejection".clone()
+        }
+        return "fuzz/protocol-violation".clone()
+    }
+    if r.failure_class == "timeout" {
+        return "replay/timeout".clone()
+    }
+    if r.failure_class == "unexpected-exit" {
+        return "replay/unexpected-exit".clone()
+    }
+    if r.failure_class == "unexpected-frame" {
+        return "replay/unexpected-frame".clone()
+    }
+    if r.failure_class == "exit-status-mismatch" {
+        return "replay/exit-status-mismatch".clone()
+    }
+    "replay/frame-mismatch".clone()
+}
+
+priv fn emit_result(mut w: std.json.Writer, r: Result) {
+    let rule_id: str = rule_id_for(r)
+    let level: str = if rule_id == "fuzz/schema-rejection" { "warning" } else { "error" }
+    w.begin_object()
+    w.field_str("ruleId", rule_id)
+    w.field_str("level", level)
+    w.key("message")
+    w.begin_object()
+    let message_text: str = if r.message.len == 0u64 {
+        "mcpcheck finding".clone()
+    } else if r.details.len == 0u64 {
+        r.message.clone()
+    } else {
+        let bounded: str = truncate_utf8(r.details.clone(), 2048u64)
+        "${r.message}\n${bounded}"
+    }
+    w.field_str("text", message_text)
+    w.end_object()
+    w.key("properties")
+    w.begin_object()
+    w.field_str("protocolVersion", r.protocol_version)
+    w.field_str("suite", r.suite)
+    w.field_str("id", r.id)
+    w.field_str("failureClass", r.failure_class)
+    w.end_object()
+    w.end_object()
+}

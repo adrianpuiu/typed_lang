@@ -1,0 +1,360 @@
+namespace mcpcheck
+
+/// Harness error while recording a session (spawn, transport, or bundle write failure):
+/// the CLI maps this to exit code 2.
+pub struct WrapError {
+    pub message: str
+}
+
+pub struct WrapOutcome {
+    pub exit: ExitInfo
+    pub incomplete: bool
+    pub frame_count: u64
+}
+
+/// How one recording session ended for `wrap_session`.
+priv enum WrapSession {
+    /// The client closed stdin and the server finished within the shutdown deadline.
+    Finished { exit: ExitInfo, incomplete: bool, frames: Vec<BundleFrame> }
+    /// The server exited before the client closed stdin; the bundle is marked incomplete.
+    EarlyExit { exit: ExitInfo, frames: Vec<BundleFrame> }
+}
+
+/// The idle window `wrap` waits for further server output after forwarding a client chunk
+/// before going back to the client's stdin. Keeps interactive request/response sessions
+/// responsive without a stdin pump task.
+pub const WRAP_IDLE_MS: u64 = 50u64
+
+priv fn record_events(
+    mut frames: Vec<BundleFrame>,
+    dir: FrameDir,
+    events: [WireEvent],
+    start_ns: u64,
+) {
+    for ev in events {
+        let now_ns: u64 = std.perf.now_ns()
+        let offset_ns: u64 = if now_ns > start_ns {
+            now_ns - start_ns
+        } else {
+            0u64
+        }
+        frames.push(BundleFrame {
+            seq: frames.len(),
+            dir,
+            offset_ns,
+            raw: ev.raw.clone(),
+            overlong: ev.overlong,
+        })
+    }
+}
+
+/// Best-effort protocol version for the manifest: the `protocolVersion` of a recorded
+/// `initialize` exchange, from either the request params or the result.
+pub fn detect_protocol_version(frames: [BundleFrame]) -> Option<str> {
+    for f in frames {
+        let body: [u8] = json_body(f.raw.view_of())
+        if !std.bytes.is_valid_utf8(body) {
+            continue
+        }
+        let v_opt: Option<std.json.Value> = try {
+            Option<std.json.Value>.Some(std.json.Value.parse_bytes(body)?)
+        } catch {
+            std.json.Bad { .. } => Option<std.json.Value>.None,
+        }
+        let v: std.json.Value = match v_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if v is .Object { .. } {
+            let params: std.json.Value = match try {
+                Option<std.json.Value>.Some(v.get("params")?)
+            } catch {
+                NotFound { .. } => Option<std.json.Value>.None,
+            } {
+                .Some(p) => p,
+                .None => continue,
+            }
+            match params.get_view("protocolVersion") {
+                .Some(pv) => match pv {
+                    .Str { value } => return .Some(value.clone()),
+                    _ => (),
+                },
+                .None => (),
+            }
+            let result: std.json.Value = match try {
+                Option<std.json.Value>.Some(v.get("result")?)
+            } catch {
+                NotFound { .. } => Option<std.json.Value>.None,
+            } {
+                .Some(r) => r,
+                .None => continue,
+            }
+            match result.get_view("protocolVersion") {
+                .Some(rv) => match rv {
+                    .Str { value } => return .Some(value.clone()),
+                    _ => (),
+                },
+                .None => (),
+            }
+        }
+    }
+    .None
+}
+
+priv fn not_reaped() -> ExitInfo {
+    ExitInfo { kind: .NotReaped, value: 0u64 }
+}
+
+priv fn wait_exit_info(mut t: Transport, timeout_ms: u64) -> ExitInfo needs { std.sys.Process } fails { WrapError } {
+    let exit: Option<ExitInfo> = try {
+        t.wait_exit(timeout_ms)?
+    } catch {
+        e => fail WrapError { message: io_error_text(e) },
+    }
+    match exit {
+        .Some(info) => info,
+        .None => not_reaped(),
+    }
+}
+
+priv fn poll_exit(mut t: Transport) -> Option<ExitInfo> needs { std.sys.Process } fails { WrapError } {
+    try {
+        t.wait_exit(0u64)?
+    } catch {
+        e => fail WrapError { message: io_error_text(e) },
+    }
+}
+
+priv fn forward_to_stdout(raw: [u8]) needs { std.sys.Stdio } fails { WrapError } {
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(raw)?
+    } catch {
+        e => fail WrapError { message: io_error_text(e) },
+    }
+}
+
+/// Reads client stdin in chunks (checking that the server is still alive first), writes each
+/// chunk to the server, and forwards server frames to stdout for a short idle window before
+/// waiting for the client again. When stdin reaches EOF it closes the server's stdin and
+/// drains remaining output within `shutdown_ms`.
+priv fn wrap_session(
+    mut t: Transport,
+    max_frame_bytes: u64,
+    shutdown_ms: u64,
+) -> WrapSession needs { std.sys.Stdio, std.sys.Process } fails { WrapError } {
+    let frames: Vec<BundleFrame> = Vec.new()
+    let c2s_framer: RawFramer = try {
+        RawFramer.new(max_frame_bytes)?
+    } catch {
+        std.Malformed { .. } => fail WrapError { message: "max frame bytes must be greater than zero" },
+    }
+    let start_ns: u64 = std.perf.now_ns()
+    let client_eof: bool = false
+    loop {
+        if client_eof {
+            break
+        }
+        match poll_exit(mut t)? {
+            .Some(info) => return .EarlyExit { exit: info, frames },
+            .None => (),
+        }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
+        let n_opt: Option<u64> = try {
+            Option<u64>.Some(std.sys.Stdio.read_in(mut buf)?)
+        } catch {
+            std.sys.IoError { .. } => Option<u64>.Some(0u64),
+        }
+        let n: u64 = match n_opt {
+            .Some(n) => n,
+            .None => 0u64,
+        }
+        if n == 0u64 {
+            client_eof = true
+        } else {
+            let chunk: Vec<u8> = Vec.new()
+            chunk.push_bytes(buf.view_of())
+            // Write one complete client line at a time, then drain the server for the idle
+            // window, so the recorded transcript preserves real wire interleaving even when
+            // a piped client delivers the whole session in one chunk.
+            let events: Vec<WireEvent> = c2s_framer.feed(chunk.view_of())
+            for ev in events.view_of() {
+                let raw: [u8] = ev.raw.view_of()
+                let write_err: Option<std.sys.IoError> = try {
+                    t.write_client(raw)?
+                    Option<std.sys.IoError>.None
+                } catch {
+                    e => Option<std.sys.IoError>.Some(e),
+                }
+                match write_err {
+                    .None => {
+                        record_events(mut frames, .C2S, [WireEvent { raw: ev.raw.clone(), overlong: ev.overlong }], start_ns)
+                    },
+                    .Some(e) => {
+                        if e.kind is .BrokenPipe {
+                            let exit: ExitInfo = wait_exit_info(mut t, shutdown_ms)?
+                            return .EarlyExit { exit, frames }
+                        }
+                        fail WrapError { message: io_error_text(e) }
+                    },
+                }
+                // Forward whatever the server produced during this turn's idle window.
+                loop {
+                    let outcome: EventOutcome = try {
+                        t.next_event(WRAP_IDLE_MS)?
+                    } catch {
+                        e => fail WrapError { message: io_error_text(e) },
+                    }
+                    match outcome {
+                        .Event(ev) => {
+                            forward_to_stdout(ev.raw.view_of())?
+                            record_events(mut frames, .S2C, [ev], start_ns)
+                        },
+                        .Eof => {
+                            let exit: ExitInfo = wait_exit_info(mut t, shutdown_ms)?
+                            return .EarlyExit { exit, frames }
+                        },
+                        .TimedOut => break,
+                    }
+                }
+            }
+        }
+    }
+    // Client stdin reached EOF: send any trailing client line (no terminator), then close the
+    // child's stdin.
+    let trailing: Vec<WireEvent> = c2s_framer.finish()
+    for ev in trailing.view_of() {
+        let raw: [u8] = ev.raw.view_of()
+        let write_err: Option<std.sys.IoError> = try {
+            t.write_client(raw)?
+            Option<std.sys.IoError>.None
+        } catch {
+            e => Option<std.sys.IoError>.Some(e),
+        }
+        match write_err {
+            .None => {
+                record_events(mut frames, .C2S, [WireEvent { raw: ev.raw.clone(), overlong: ev.overlong }], start_ns)
+            },
+            .Some(e) => {
+                if e.kind is .BrokenPipe {
+                    let exit: ExitInfo = wait_exit_info(mut t, shutdown_ms)?
+                    return .EarlyExit { exit, frames }
+                }
+                fail WrapError { message: io_error_text(e) }
+            },
+        }
+    }
+    t.close_stdin()
+    let drain_start_ns: u64 = std.perf.now_ns()
+    loop {
+        let now_ns: u64 = std.perf.now_ns()
+        let left_ms: u64 = remaining_timeout_ms(drain_start_ns, shutdown_ms, now_ns)
+        if left_ms == 0u64 {
+            return .Finished { exit: not_reaped(), incomplete: true, frames }
+        }
+        let outcome: EventOutcome = try {
+            t.next_event(left_ms)?
+        } catch {
+            e => fail WrapError { message: io_error_text(e) },
+        }
+        match outcome {
+            .Event(ev) => {
+                forward_to_stdout(ev.raw.view_of())?
+                record_events(mut frames, .S2C, [ev], start_ns)
+            },
+            .Eof => {
+                let exit: ExitInfo = wait_exit_info(mut t, left_ms)?
+                return .Finished { exit, incomplete: false, frames }
+            },
+            .TimedOut => {
+                let exit: ExitInfo = wait_exit_info(mut t, 0u64)?
+                if exit.kind is .NotReaped {
+                    return .Finished { exit: not_reaped(), incomplete: true, frames }
+                }
+                return .Finished { exit, incomplete: false, frames }
+            },
+        }
+    }
+}
+
+priv fn created_unix() -> u64 needs { std.sys.Clock } {
+    let wall: std.time.Timestamp = std.sys.Clock.wall()
+    let secs: i64 = std.i64.div_floor(wall.ns, 1_000_000_000i64)
+    if secs > 0i64 {
+        secs.to_u64()
+    } else {
+        0u64
+    }
+}
+
+/// Records one server session: forwards stdin to the server and server stdout to this
+/// process's stdout, frames both directions, and writes the bundle when the session ends.
+/// A server that exits before the client closes stdin is recorded as an incomplete bundle.
+pub fn run_wrap(
+    server: ServerInfo,
+    out_dir: str,
+    max_frame_bytes: u64,
+    shutdown_ms: u64,
+) -> WrapOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { WrapError } {
+    let t: Transport = try {
+        Transport.spawn(server.argv.view_of(), server.cwd, max_frame_bytes, DEFAULT_STDERR_CAPTURE_BYTES)?
+    } catch {
+        e => fail WrapError { message: io_error_text(e) },
+    }
+    let session: WrapSession = try {
+        wrap_session(mut t, max_frame_bytes, shutdown_ms)?
+    } catch {
+        e => {
+            t.abort()
+            fail e
+        },
+    }
+    match session {
+        .Finished { exit, incomplete, frames } => {
+            let stderr: Vec<u8> = t.stderr_bytes()
+            let final_exit: ExitInfo = if incomplete {
+                t.abort()
+                not_reaped()
+            } else {
+                try {
+                    t.close_exit()?
+                } catch {
+                    e => fail WrapError { message: io_error_text(e) },
+                }
+            }
+            let created: u64 = created_unix()
+            let protocol: Option<str> = detect_protocol_version(frames.view_of())
+            let recorded_server: ServerInfo = ServerInfo {
+                argv: server.argv.clone(),
+                cwd: server.cwd.clone(),
+                protocol_version: protocol,
+            }
+            try {
+                write_bundle(out_dir, recorded_server, created, final_exit, incomplete, frames.view_of(), stderr.view_of())?
+            } catch {
+                e => fail WrapError { message: io_error_text(e) },
+            }
+            WrapOutcome { exit: final_exit, incomplete, frame_count: frames.len() }
+        },
+        .EarlyExit { exit, frames } => {
+            let stderr: Vec<u8> = t.stderr_bytes()
+            let final_exit: ExitInfo = try {
+                t.close_exit()?
+            } catch {
+                e => fail WrapError { message: io_error_text(e) },
+            }
+            let created: u64 = created_unix()
+            let protocol: Option<str> = detect_protocol_version(frames.view_of())
+            let recorded_server: ServerInfo = ServerInfo {
+                argv: server.argv.clone(),
+                cwd: server.cwd.clone(),
+                protocol_version: protocol,
+            }
+            try {
+                write_bundle(out_dir, recorded_server, created, final_exit, true, frames.view_of(), stderr.view_of())?
+            } catch {
+                e => fail WrapError { message: io_error_text(e) },
+            }
+            WrapOutcome { exit: final_exit, incomplete: true, frame_count: frames.len() }
+        },
+    }
+}

@@ -1,0 +1,105 @@
+namespace mcpcheck
+
+/// The tool name `--version` and usage lines show.
+pub const TOOL_NAME: str = "mcpcheck"
+/// The tool version reported by `--version` and recorded in bundle manifests.
+pub const TOOL_VERSION: str = "0.1.0"
+/// Default replay/conform per-turn deadline.
+pub const DEFAULT_TIMEOUT_MS: u64 = 5000u64
+/// Default inbound frame cap, matching `mcp.DEFAULT_MAX_MESSAGE_BYTES`.
+pub const DEFAULT_MAX_FRAME_BYTES: u64 = 4194304u64
+/// Default total bundle size accepted on load (64 MiB).
+pub const DEFAULT_MAX_BUNDLE_BYTES: u64 = 67108864u64
+
+/// `argv` split at the first literal `--`: mcpcheck options before it, the exact server
+/// command (including any later `--`, `--help`, or flags) after it.
+pub struct SplitArgs {
+    pub opts: Vec<str>
+    pub server: Vec<str>
+}
+
+pub fn split_argv(args: [str]) -> SplitArgs {
+    let opts: Vec<str> = Vec.new()
+    let server: Vec<str> = Vec.new()
+    let after_dash: bool = false
+    for a in args {
+        if !after_dash && a == "--" {
+            after_dash = true
+            continue
+        }
+        if after_dash {
+            server.push(a.clone())
+        } else {
+            opts.push(a.clone())
+        }
+    }
+    SplitArgs { opts, server }
+}
+
+/// The mcpcheck subcommands and their options (server argv arrives separately, after `--`).
+@derive(cli.Command)
+pub enum Command {
+    @cli.Command(help: "Record one server session into a replayable bundle")
+    Wrap {
+        @cli.Command(value_name: "DIR", help: "Bundle directory to write", default: "mcpcheck-bundle")
+        out: str,
+        @cli.Command(value_name: "MS", help: "Shutdown deadline in milliseconds", default: "5000")
+        timeout_ms: u64,
+        @cli.Command(value_name: "BYTES", help: "Maximum bytes in one framed line", default: "4194304")
+        max_frame_bytes: u64,
+    },
+    @cli.Command(help: "Replay a recorded bundle and report the first divergence")
+    Replay {
+        @cli.Command(value_name: "DIR", help: "Bundle directory to replay", default: "mcpcheck-bundle")
+        bundle: str,
+        @cli.Command(value_name: "FILE", help: "Write a JUnit XML report to FILE")
+        junit: Option<str>,
+        @cli.Command(value_name: "FILE", help: "Write a SARIF 2.1.0 report to FILE")
+        sarif: Option<str>,
+        @cli.Command(help: "CI mode: machine-readable output only")
+        ci: bool,
+        @cli.Command(value_name: "MS", help: "Per-turn deadline in milliseconds", default: "5000")
+        timeout_ms: u64,
+        @cli.Command(value_name: "BYTES", help: "Maximum total bundle bytes to load", default: "67108864")
+        max_bundle_bytes: u64,
+    },
+    @cli.Command(help: "Run MCP conformance checks against a server")
+    Conform {
+        @cli.Command(value_name: "PROTO", help: "Protocol revisions: all, 2025-06-18, 2025-11-25, 2026-07-28", default: "all")
+        protocol: str,
+        @cli.Command(value_name: "FILE", help: "Write a JUnit XML report to FILE")
+        junit: Option<str>,
+        @cli.Command(value_name: "FILE", help: "Write a SARIF 2.1.0 report to FILE")
+        sarif: Option<str>,
+        @cli.Command(value_name: "MS", help: "Per-check deadline in milliseconds", default: "5000")
+        timeout_ms: u64,
+    },
+    @cli.Command(help: "Fuzz tool calls from tool schemas and shrink failures")
+    Fuzz {
+        @cli.Command(value_name: "SEED", help: "Tape seed", default: "1")
+        seed: u64,
+        @cli.Command(value_name: "N", help: "Trial cases", default: "25")
+        cases: u64,
+        @cli.Command(value_name: "MS", help: "Time box in milliseconds (0 = none)", default: "0")
+        time_box_ms: u64,
+        @cli.Command(value_name: "N", help: "Maximum calls per trial", default: "4")
+        max_calls: u64,
+        @cli.Command(value_name: "PROTO", help: "Protocol revision: 2025-06-18, 2025-11-25, 2026-07-28", default: "2025-11-25")
+        protocol: str,
+        @cli.Command(value_name: "TOKEN", help: "Replay one bt1_ witness token")
+        replay: Option<str>,
+        @cli.Command(value_name: "N", help: "Maximum shrink replay steps", default: "256")
+        shrink_steps: u64,
+        @cli.Command(value_name: "FILE", help: "Write a JUnit XML report to FILE")
+        junit: Option<str>,
+        @cli.Command(value_name: "FILE", help: "Write a SARIF 2.1.0 report to FILE")
+        sarif: Option<str>,
+        @cli.Command(value_name: "MS", help: "Per-call deadline in milliseconds", default: "5000")
+        timeout_ms: u64,
+    },
+}
+
+/// Parses the mcpcheck option words (everything before the first literal `--`).
+pub fn parse_command(opts: Vec<str>) -> Command fails { cli.Usage } {
+    cli.parse_versioned<Command>(TOOL_NAME, TOOL_VERSION, opts)?
+}

@@ -1,0 +1,269 @@
+namespace mcpcheck
+
+priv fn ok_response(id: i64) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
+}
+
+test "conform e1 check table is a five-id subset of the full table" {
+    let checks = e1_checks()
+    assert checks.len() == 5u64
+    assert checks[0].id == "framing/single-line-json"
+    assert checks[0].applicability is .All
+    assert checks[1].id == "jsonrpc/parse-error"
+    assert checks[1].applicability is .All
+    assert checks[2].id == "jsonrpc/unknown-method"
+    assert checks[2].applicability is .All
+    assert checks[3].id == "tools/list-shape"
+    assert checks[3].applicability is .All
+    assert checks[4].id == "handshake/initialize"
+    assert checks[4].applicability is .Handshake
+
+    let all = all_checks()
+    for c in checks.view_of() {
+        let found: bool = false
+        for a in all.view_of() {
+            if a.id == c.id && a.applicability == c.applicability {
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
+test "conform c01 framing accepts one matching object line only" {
+    let good: Vec<str> = Vec.new()
+    good.push(ok_response(2))
+    assert conform_c01_framing(good.view_of(), 2i64) is .None
+
+    let empty: Vec<str> = Vec.new()
+    assert conform_c01_framing(empty.view_of(), 2i64) is .Some(_)
+
+    let two: Vec<str> = Vec.new()
+    two.push(ok_response(2))
+    two.push(ok_response(2))
+    match conform_c01_framing(two.view_of(), 2i64) {
+        .Some(msg) => assert msg.contains("exactly one"),
+        .None => assert false,
+    }
+
+    let bad: Vec<str> = Vec.new()
+    bad.push("not json")
+    assert conform_c01_framing(bad.view_of(), 2i64) is .Some(_)
+
+    let wrong_id: Vec<str> = Vec.new()
+    wrong_id.push(ok_response(9))
+    match conform_c01_framing(wrong_id.view_of(), 2i64) {
+        .Some(msg) => assert msg.contains("id"),
+        .None => assert false,
+    }
+
+    let wrong_version: Vec<str> = Vec.new()
+    wrong_version.push("{\"jsonrpc\":\"1.0\",\"id\":2,\"result\":{}}")
+    match conform_c01_framing(wrong_version.view_of(), 2i64) {
+        .Some(msg) => assert msg.contains("jsonrpc"),
+        .None => assert false,
+    }
+}
+
+test "conform c02 parse error expects minus 32700" {
+    let good = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}"
+    assert conform_c02_parse_error(good) is .None
+    let absent_id = "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}"
+    assert conform_c02_parse_error(absent_id) is .None
+
+    let wrong_code = "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32601,\"message\":\"no\"}}"
+    match conform_c02_parse_error(wrong_code) {
+        .Some(msg) => assert msg.contains("-32700"),
+        .None => assert false,
+    }
+    assert conform_c02_parse_error(ok_response(1)) is .Some(_)
+    assert conform_c02_parse_error("not json") is .Some(_)
+}
+
+test "conform c04 unknown method expects minus 32601 and lenient id" {
+    let good = "{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32601,\"message\":\"not found\"}}"
+    assert conform_c04_unknown_method(good, 4i64) is .None
+    let no_id = "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32601,\"message\":\"not found\"}}"
+    assert conform_c04_unknown_method(no_id, 4i64) is .None
+
+    let wrong_code = "{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32602,\"message\":\"bad\"}}"
+    assert conform_c04_unknown_method(wrong_code, 4i64) is .Some(_)
+    let wrong_id = "{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32601,\"message\":\"not found\"}}"
+    match conform_c04_unknown_method(wrong_id, 4i64) {
+        .Some(msg) => assert msg.contains("id"),
+        .None => assert false,
+    }
+    assert conform_c04_unknown_method(ok_response(4), 4i64) is .Some(_)
+}
+
+test "conform c08 tools list shape with unique names and object schemas" {
+    let good = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"echo_strict\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]}}"
+    assert conform_c08_tools_list(good) is .None
+    let empty_tools = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}"
+    assert conform_c08_tools_list(empty_tools) is .None
+
+    assert conform_c08_tools_list("{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000}}") is .Some(_)
+    assert conform_c08_tools_list("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}") is .Some(_)
+    assert conform_c08_tools_list("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":{}}}") is .Some(_)
+
+    let duplicate = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+    match conform_c08_tools_list(duplicate) {
+        .Some(msg) => assert msg.contains("duplicate"),
+        .None => assert false,
+    }
+    let empty_name = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+    assert conform_c08_tools_list(empty_name) is .Some(_)
+    let bad_schema = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"string\"}}]}}"
+    assert conform_c08_tools_list(bad_schema) is .Some(_)
+    let missing_schema = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"echo\"}]}}"
+    assert conform_c08_tools_list(missing_schema) is .Some(_)
+}
+
+test "conform c09 initialize result matches requested version and objects" {
+    let good = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"serverInfo\":{\"name\":\"mock\",\"version\":\"0\"}}}"
+    assert conform_c09_initialize(good, .V2025_11_25) is .None
+
+    let wrong_version = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"serverInfo\":{\"name\":\"mock\",\"version\":\"0\"}}}"
+    match conform_c09_initialize(wrong_version, .V2025_11_25) {
+        .Some(msg) => assert msg.contains("protocolVersion"),
+        .None => assert false,
+    }
+    let missing_caps = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\",\"serverInfo\":{\"name\":\"mock\",\"version\":\"0\"}}}"
+    assert conform_c09_initialize(missing_caps, .V2025_11_25) is .Some(_)
+    let bad_server_info = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"serverInfo\":\"mock\"}}"
+    assert conform_c09_initialize(bad_server_info, .V2025_11_25) is .Some(_)
+    assert conform_c09_initialize(ok_response(1), .V2025_11_25) is .Some(_)
+}
+
+test "conform full table is fifteen unique ids" {
+    let checks = all_checks()
+    assert checks.len() == 15u64
+    let ids: Vec<str> = Vec.new()
+    for c in checks.view_of() {
+        ids.push(c.id.clone())
+    }
+    for i in 0..ids.len() {
+        for j in (i + 1u64)..ids.len() {
+            assert ids[i] != ids[j]
+        }
+    }
+    assert checks[2].id == "jsonrpc/invalid-request"
+    assert checks[4].id == "jsonrpc/invalid-params"
+    assert checks[5].id == "encoding/bad-utf8"
+    assert checks[6].id == "limits/oversized-frame"
+    assert checks[9].id == "handshake/pre-init-gate"
+    assert checks[10].id == "handshake/ready-and-duplicate"
+    assert checks[11].id == "tools/call-unknown"
+    assert checks[11].applicability is .Handshake
+    assert checks[12].id == "modern/stateless-discover"
+    assert checks[12].applicability is .Modern
+    assert checks[13].id == "modern/unsupported-version"
+    assert checks[14].id == "modern/meta-validation"
+    assert checks_for(.V2025_06_18).len() == 12u64
+    assert checks_for(.V2025_11_25).len() == 12u64
+    assert checks_for(.V2026_07_28).len() == 11u64
+    let total: u64 = conform_versions("all").len()
+    let cases: u64 = 0u64
+    for v in conform_versions("all").view_of() {
+        cases += checks_for(v).len()
+    }
+    assert cases == 35u64
+}
+
+test "conform c03 invalid request expects minus 32600" {
+    let id_null_reply = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"request id must not be null\"}}"
+    let id_null_pass: bool = conform_c03_invalid_request(id_null_reply) is .None
+    std.test.assert_eq("id null passes", id_null_pass, true)
+    let batch_reply = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"batch requests are not supported\"}}"
+    let batch_pass: bool = conform_c03_invalid_request(batch_reply) is .None
+    std.test.assert_eq("batch passes", batch_pass, true)
+    let ok_fails: bool = conform_c03_invalid_request(ok_response(1)) is .Some(_)
+    std.test.assert_eq("success fails", ok_fails, true)
+    let wrong = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32601,\"message\":\"no\"}}"
+    match conform_c03_invalid_request(wrong) {
+        .Some(msg) => std.test.assert_eq("wrong code message", msg.contains("-32600"), true),
+        .None => std.test.assert_eq("wrong code fails", false, true),
+    }
+}
+
+test "conform c05 invalid params expects minus 32602" {
+    let bad = "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32602,\"message\":\"params\"}}"
+    assert conform_c05_invalid_params(bad) is .None
+    assert conform_c05_invalid_params(ok_response(2)) is .Some(_)
+    let wrong = "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"no\"}}"
+    assert conform_c05_invalid_params(wrong) is .Some(_)
+}
+
+test "conform c06 bad utf8 expects parse error and recovery" {
+    let err = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}"
+    assert conform_c06_bad_utf8(err) is .None
+    assert conform_c06_bad_utf8(ok_response(1)) is .Some(_)
+    assert conform_c06_recovery(ok_response(4)) is .None
+    assert conform_c06_recovery("{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}") is .Some(_)
+}
+
+test "conform c07 oversized frame expects minus 32600 then recovery" {
+    let err = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"too big\"}}"
+    assert conform_c07_oversized(err) is .None
+    assert conform_c07_oversized(ok_response(1)) is .Some(_)
+    assert conform_c07_recovery(ok_response(5)) is .None
+    assert conform_c07_recovery(err) is .Some(_)
+}
+
+test "conform c10 pre-init gate rejects tools list before initialize" {
+    let err = "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32600,\"message\":\"server not initialized\"}}"
+    assert conform_c10_pre_init_gate(err) is .None
+    assert conform_c10_pre_init_gate(ok_response(2)) is .Some(_)
+    let wrong = "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"no\"}}"
+    assert conform_c10_pre_init_gate(wrong) is .Some(_)
+}
+
+test "conform c11 ping succeeds and duplicate initialize is rejected" {
+    let ping = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}"
+    assert conform_c11_ping(ping, 2i64) is .None
+    assert conform_c11_ping(ok_response(9), 2i64) is .Some(_)
+    let duplicate = "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32600,\"message\":\"already\"}}"
+    assert conform_c11_duplicate_initialize(duplicate) is .None
+    assert conform_c11_duplicate_initialize(ok_response(3)) is .Some(_)
+}
+
+test "conform c12 unknown tool is invalid params then tools list still works" {
+    let err = "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32602,\"message\":\"unknown tool\"}}"
+    assert conform_c12_unknown_tool(err) is .None
+    assert conform_c12_unknown_tool(ok_response(2)) is .Some(_)
+    let list = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"tools\":[]}}"
+    assert conform_c12_recovery(list) is .None
+    assert conform_c12_recovery(ok_response(3)) is .Some(_)
+}
+
+test "conform c13 modern discover shape and removed methods" {
+    let discover = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"complete\",\"ttlMs\":300000,\"cacheScope\":\"process\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"mock\",\"version\":\"0\"}},\"supportedVersions\":[\"2026-07-28\"]}}"
+    assert conform_c13_modern_discover(discover) is .None
+    assert conform_c13_modern_discover(ok_response(1)) is .Some(_)
+    let missing_meta = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"complete\"}}"
+    assert conform_c13_modern_discover(missing_meta) is .Some(_)
+    let removed = "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"not found\"}}"
+    assert conform_c13_removed_method(removed) is .None
+    assert conform_c13_removed_method(ok_response(2)) is .Some(_)
+}
+
+test "conform c14 unsupported version error data" {
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32022,\"message\":\"Unsupported protocol version\",\"data\":{\"supported\":[\"2026-07-28\",\"2025-11-25\"],\"requested\":\"2025-11-25\"}}}"
+    assert conform_c14_unsupported_version(line, "2025-11-25") is .None
+    let wrong_requested = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32022,\"message\":\"Unsupported protocol version\",\"data\":{\"supported\":[\"2026-07-28\"],\"requested\":\"1999-01-01\"}}}"
+    assert conform_c14_unsupported_version(wrong_requested, "2025-11-25") is .Some(_)
+    let wrong_code = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"no\",\"data\":{\"supported\":[\"2026-07-28\"],\"requested\":\"2025-11-25\"}}}"
+    assert conform_c14_unsupported_version(wrong_code, "2025-11-25") is .Some(_)
+    assert conform_c14_unsupported_version(ok_response(1), "2025-11-25") is .Some(_)
+}
+
+test "conform c15 modern meta validation" {
+    let missing = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"missing _meta\"}}"
+    assert conform_c15_missing_meta(missing) is .None
+    assert conform_c15_missing_meta(ok_response(1)) is .Some(_)
+    let complete = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"resultType\":\"complete\",\"ttlMs\":300000,\"cacheScope\":\"process\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"mock\",\"version\":\"0\"}},\"tools\":[]}}"
+    assert conform_c15_complete(complete) is .None
+    assert conform_c15_complete(ok_response(2)) is .Some(_)
+    let no_ttl = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"resultType\":\"complete\",\"cacheScope\":\"process\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"mock\",\"version\":\"0\"}},\"tools\":[]}}"
+    assert conform_c15_complete(no_ttl) is .Some(_)
+}

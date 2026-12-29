@@ -1,0 +1,68 @@
+# Self-test for the composite action at the repository root. Reuses the checked-out
+# mcpcheck workspace, builds mcpcheck through the action, and checks both a passing
+# conform run and a failing fuzz run with JUnit/SARIF artifact upload.
+name: mcpcheck-action-selftest
+
+on:
+  push:
+    paths:
+      - "action.yml"
+      - "mcpcheck/scripts/**"
+      - "mcpcheck/**"
+      - ".github/workflows/mcpcheck-action-selftest.yml"
+  pull_request:
+    paths:
+      - "action.yml"
+      - "mcpcheck/scripts/**"
+      - "mcpcheck/**"
+      - ".github/workflows/mcpcheck-action-selftest.yml"
+  workflow_dispatch:
+
+jobs:
+  action-selftest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      - name: Install Blood 0.0.25
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build mock_server fixture
+        working-directory: mcpcheck
+        run: |
+          mkdir -p build
+          blood build mock_server.main -o build/mock_server
+          chmod +x build/mock_server
+
+      - name: Run action (conform, expected pass)
+        uses: ./
+        with:
+          command: conform
+          server: ${{ github.workspace }}/mcpcheck/build/mock_server ok
+          args: --protocol 2025-11-25 --timeout-ms 5000
+          junit: ${{ runner.temp }}/action-conform.xml
+          sarif: ${{ runner.temp }}/action-conform.sarif
+          artifact-name: mcpcheck-selftest-conform
+
+      - name: Run action (fuzz crash, expected exit 1)
+        id: fuzz
+        continue-on-error: true
+        uses: ./
+        with:
+          command: fuzz
+          server: ${{ github.workspace }}/mcpcheck/build/mock_server crash-on-schema-edge
+          args: --seed 7 --cases 10 --shrink-steps 64 --timeout-ms 2000
+          junit: ${{ runner.temp }}/action-fuzz.xml
+          sarif: ${{ runner.temp }}/action-fuzz.sarif
+          artifact-name: mcpcheck-selftest-fuzz
+
+      - name: Assert fuzz exit code 1 propagated
+        if: steps.fuzz.outcome != 'failure'
+        run: |
+          echo "expected the fuzz action step to fail with exit code 1" >&2
+          exit 1

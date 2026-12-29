@@ -1,0 +1,154 @@
+namespace mcpcheck
+
+priv fn db(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+test "diff identical json has no entries" {
+    let raw = db("{\"jsonrpc\":\"2.0\",\"id\":1}\n")
+    let d = diff_json_lines(raw.view_of(), raw.view_of())
+    assert d.parsed
+    assert d.entries.len() == 0u64
+    assert !d.truncated
+}
+
+test "diff whitespace and key order are semantically equal" {
+    let a = db("{\"a\":1,\"b\":2}\n")
+    let b = db("{\"b\": 2, \"a\": 1}\r\n")
+    let d = diff_json_lines(a.view_of(), b.view_of())
+    assert d.parsed
+    assert d.entries.len() == 0u64
+    assert !d.truncated
+}
+
+test "diff reports changed missing and added fields with pointers" {
+    let a = db("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}\n")
+    let b = db("{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601}}\n")
+    let d = diff_json_lines(a.view_of(), b.view_of())
+    assert d.parsed
+    assert d.entries.len() == 3u64
+    assert d.entries[0].path == "/id"
+    assert d.entries[0].kind is .Changed
+    assert d.entries[0].expected == "1"
+    assert d.entries[0].actual == "2"
+    assert d.entries[1].path == "/result"
+    assert d.entries[1].kind is .Missing
+    assert d.entries[1].expected.contains("tools")
+    assert d.entries[2].path == "/error"
+    assert d.entries[2].kind is .Added
+    assert d.entries[2].actual.contains("-32601")
+}
+
+test "diff recurses nested objects and arrays with escaped pointers" {
+    let a = db("{\"a\":{\"b\":[1,2,{\"c\":\"x\",\"a/b\":1,\"t~u\":2}]}}\n")
+    let b = db("{\"a\":{\"b\":[1,3,{\"c\":\"y\",\"d\":true,\"a/b\":1,\"t~u\":3}]}}\n")
+    let d = diff_json_lines(a.view_of(), b.view_of())
+    assert d.parsed
+    assert d.entries.len() == 4u64
+    assert d.entries[0].path == "/a/b/1"
+    assert d.entries[0].kind is .Changed
+    assert d.entries[0].expected == "2"
+    assert d.entries[0].actual == "3"
+    assert d.entries[1].path == "/a/b/2/c"
+    assert d.entries[1].kind is .Changed
+    assert d.entries[2].path == "/a/b/2/t~0u"
+    assert d.entries[2].kind is .Changed
+    assert d.entries[3].path == "/a/b/2/d"
+    assert d.entries[3].kind is .Added
+}
+
+test "diff reports array length and root value changes" {
+    let d = diff_json_lines(db("[1,2,3]").view_of(), db("[1,4]").view_of())
+    assert d.parsed
+    assert d.entries.len() == 2u64
+    assert d.entries[0].path == "/1"
+    assert d.entries[0].kind is .Changed
+    assert d.entries[1].path == "/2"
+    assert d.entries[1].kind is .Missing
+    let r = diff_json_lines(db("\"a\"").view_of(), db("\"b\"").view_of())
+    assert r.parsed
+    assert r.entries.len() == 1u64
+    assert r.entries[0].path == ""
+    assert r.entries[0].kind is .Changed
+    assert format_json_diff(r, db("\"a\"").view_of(), db("\"b\"").view_of()).contains("(root)")
+}
+
+test "diff enforces depth entry and text bounds" {
+    let deep_a: str = ""
+    let deep_b: str = ""
+    for _ in 0..12u64 {
+        deep_a.push("{\"a\":")
+        deep_b.push("{\"a\":")
+    }
+    deep_a.push("1")
+    deep_b.push("2")
+    for _ in 0..12u64 {
+        deep_a.push("}")
+        deep_b.push("}")
+    }
+    let dd = diff_json_lines(deep_a, deep_b)
+    assert dd.parsed
+    assert dd.truncated
+    for e in dd.entries {
+        assert e.kind is .DepthLimited
+        assert e.path.len() <= 2u64 * DEFAULT_DIFF_MAX_DEPTH
+    }
+
+    let long_value: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let big_a: str = "{"
+    let big_b: str = "{"
+    for i in 0..60u64 {
+        if i > 0u64 {
+            big_a.push(",")
+            big_b.push(",")
+        }
+        big_a.push("\"k$i\":\"$long_value\"")
+        big_b.push("\"k$i\":\"other-$i\"")
+    }
+    big_a.push("}")
+    big_b.push("}")
+    let dbounded = diff_json_lines(big_a, big_b)
+    assert dbounded.parsed
+    assert dbounded.entries.len() == DEFAULT_DIFF_MAX_ENTRIES
+    assert dbounded.truncated
+    for e in dbounded.entries {
+        assert e.expected.len() <= DEFAULT_DIFF_MAX_TEXT + 3u64
+        assert e.actual.len() <= DEFAULT_DIFF_MAX_TEXT + 3u64
+    }
+}
+
+test "diff falls back safely for non-json and invalid utf8" {
+    let bad = db("not json\n")
+    let d = diff_json_lines(bad.view_of(), db("{\"a\":1}").view_of())
+    assert !d.parsed
+    assert d.entries.len() == 0u64
+    let invalid: Vec<u8> = Vec.new()
+    invalid.push_bytes([0x7Bu8, 0x22u8, 0xFFu8, 0x0Au8, 0x7Du8])
+    let d2 = diff_json_lines(bad.view_of(), invalid.view_of())
+    assert !d2.parsed
+    let text = format_json_diff(d2, bad.view_of(), invalid.view_of())
+    assert text.contains("not valid UTF-8 JSON")
+    assert text.contains("\\xff")
+    assert text.contains("\\n")
+}
+
+test "wire preview escapes control and invalid bytes and bounds output" {
+    let invalid: Vec<u8> = Vec.new()
+    invalid.push_bytes([0x61u8, 0x0Au8, 0x09u8, 0x5Cu8, 0xFFu8, 0x62u8])
+    let s = wire_preview(invalid.view_of(), 100u64)
+    assert s == "a\\n\\t\\\\\\xffb"
+    let long = std.bytes.of_str("abcdefghijklmnopqrstuvwxyz")
+    let t = wire_preview(long.view_of(), 5u64)
+    assert t == "abcde..."
+    assert truncate_utf8("hello world", 5u64) == "hello..."
+    assert truncate_utf8("hello", 5u64) == "hello"
+}
+
+test "format diff renders entries and truncation" {
+    let a = db("{\"x\":1,\"y\":2}")
+    let b = db("{\"x\":3}")
+    let d = diff_json_lines(a.view_of(), b.view_of())
+    let out = format_json_diff(d, a.view_of(), b.view_of())
+    assert out.contains("/x (changed): expected 1, actual 3")
+    assert out.contains("/y (missing): expected 2, actual <missing>")
+}

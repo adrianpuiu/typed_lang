@@ -1,0 +1,12 @@
+Package {
+    name: "mock_server"
+    version: "0.1.0"
+    src: "."
+    entry: "mock_server.main"
+    deps: [
+        Dep { name: "mcp" },
+        Dep { name: "jsonrpc" },
+        Dep { name: "mcp.stdio", caps: [.Stdio] },
+    ]
+    caps: [.Stdio, .Clock, .Env]
+}

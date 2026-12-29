@@ -1,0 +1,178 @@
+namespace mcpcheck
+
+priv fn bundle_load_fails(dir: str, max: u64) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = load_bundle(dir, max)?
+        false
+    } catch {
+        BundleError { .. } => true,
+    }
+}
+
+priv fn io_sample_frames() -> Vec<BundleFrame> {
+    let fs: Vec<BundleFrame> = Vec.new()
+    let raw1 = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1}\n")
+    fs.push(BundleFrame { seq: 0u64, dir: .C2S, offset_ns: 10u64, raw: raw1, overlong: false })
+    let raw2: Vec<u8> = Vec.new()
+    raw2.push_bytes([0x7Bu8, 0x22u8, 0xFFu8, 0x22u8, 0x7Du8, 0x0Du8, 0x0Au8])
+    fs.push(BundleFrame { seq: 1u64, dir: .S2C, offset_ns: 20u64, raw: raw2, overlong: false })
+    fs
+}
+
+priv fn io_sample_server() -> ServerInfo {
+    ServerInfo { argv: ["mock", "--flag"], cwd: "/work", protocol_version: .Some("2025-11-25") }
+}
+
+priv fn io_code_exit() -> ExitInfo {
+    ExitInfo { kind: .Code, value: 0u64 }
+}
+
+@tag("native")
+test "bundle files roundtrip preserves raw bytes stderr and manifest fields" {
+    provide { std.sys.MemFs } {
+        let frames = io_sample_frames()
+        let stderr = std.bytes.of_str("server stderr\n")
+        let m = write_bundle("/b1", io_sample_server(), 1234u64, io_code_exit(), false, frames.view_of(), stderr.view_of())?
+        assert m.format == 1u64
+        assert m.tool == "mcpcheck"
+        assert m.tool_version == "0.1.0"
+        assert m.frame_count == 2u64
+        assert m.stderr_bytes == 14u64
+        assert m.created_unix == 1234u64
+        let b = load_bundle("/b1", 65536u64)?
+        assert b.manifest.frame_count == 2u64
+        assert b.manifest.transcript_sha256 == m.transcript_sha256
+        assert b.manifest.server.argv.len() == 2u64
+        assert b.manifest.server.argv[0] == "mock"
+        assert b.manifest.server.argv[1] == "--flag"
+        assert b.manifest.server.protocol_version == .Some("2025-11-25")
+        assert b.manifest.exit.kind is .Code
+        assert b.manifest.exit.value == 0u64
+        assert !b.manifest.incomplete
+        assert b.frames.len() == 2u64
+        assert b.frames[0].seq == 0u64
+        assert b.frames[0].dir is .C2S
+        assert b.frames[0].offset_ns == 10u64
+        assert b.frames[0].raw == std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1}\n")
+        assert b.frames[1].dir is .S2C
+        assert b.frames[1].raw.len() == 7u64
+        assert b.frames[1].raw[2] == 0xFFu8
+        assert b.frames[1].raw[5] == 0x0Du8
+        assert b.frames[1].raw[6] == 0x0Au8
+        assert b.stderr == stderr
+    }
+}
+
+@tag("native")
+test "bundle files manifest has no environment values" {
+    provide { std.sys.MemFs } {
+        let frames = io_sample_frames()
+        let _ = write_bundle("/b2", io_sample_server(), 1u64, io_code_exit(), false, frames.view_of(), [])?
+        let text = std.sys.Fs.read_regular_bounded("/b2/manifest.json", 65536u64)?.into_str_lossy()
+        assert !text.contains("\"env\"")
+        assert text.contains("\"argv\"")
+        assert text.contains("\"transcript_sha256\"")
+    }
+}
+
+@tag("native")
+test "bundle files reject corrupted transcript byte" {
+    provide { std.sys.MemFs } {
+        let frames = io_sample_frames()
+        let _ = write_bundle("/b3", io_sample_server(), 1u64, io_code_exit(), false, frames.view_of(), [])?
+        let orig = std.sys.Fs.read_regular_bounded("/b3/frames.jsonl", 65536u64)?
+        let raw: [u8] = orig.view_of()
+        let bad: Vec<u8> = Vec.new()
+        bad.push_bytes(raw[0..raw.len - 1u64])
+        bad.push(if raw[raw.len - 1u64] == 'x' { 'y' } else { 'x' })
+        std.sys.Fs.write_atomic("/b3/frames.jsonl", bad.view_of())?
+        assert bundle_load_fails("/b3", 65536u64)
+    }
+}
+
+@tag("native")
+test "bundle files reject unknown format version" {
+    provide { std.sys.MemFs } {
+        let frames = io_sample_frames()
+        let mut_m = write_bundle("/b4", io_sample_server(), 1u64, io_code_exit(), false, frames.view_of(), [])?
+        mut_m.format = 2u64
+        write_bundle_with_manifest("/b4", mut_m, frames.view_of(), [])?
+        assert bundle_load_fails("/b4", 65536u64)
+    }
+}
+
+@tag("native")
+test "bundle files reject non-monotonic sequence numbers" {
+    provide { std.sys.MemFs } {
+        let frames: Vec<BundleFrame> = Vec.new()
+        let raw = std.bytes.of_str("a\n")
+        frames.push(BundleFrame { seq: 1u64, dir: .C2S, offset_ns: 0u64, raw: raw.clone(), overlong: false })
+        frames.push(BundleFrame { seq: 0u64, dir: .S2C, offset_ns: 0u64, raw: raw.clone(), overlong: false })
+        let m = build_manifest(io_sample_server(), 1u64, io_code_exit(), false, frames.view_of(), 0u64)
+        write_bundle_with_manifest("/b5", m, frames.view_of(), [])?
+        assert bundle_load_fails("/b5", 65536u64)
+    }
+}
+
+@tag("native")
+test "bundle files reject truncated jsonl and missing manifest" {
+    provide { std.sys.MemFs } {
+        let frames = io_sample_frames()
+        let _ = write_bundle("/b6", io_sample_server(), 1u64, io_code_exit(), false, frames.view_of(), [])?
+        std.sys.Fs.write_atomic("/b6/frames.jsonl", std.bytes.of_str("{\"seq\":0").view_of())?
+        assert bundle_load_fails("/b6", 65536u64)
+        std.sys.Fs.write_atomic("/b6/manifest.json", std.bytes.of_str("not json").view_of())?
+        assert bundle_load_fails("/b6", 65536u64)
+        std.sys.Fs.write_atomic("/b6/manifest.json", std.bytes.of_str("{}").view_of())?
+        assert bundle_load_fails("/b6", 65536u64)
+        std.sys.Fs.remove("/b6/manifest.json")?
+        assert bundle_load_fails("/b6", 65536u64)
+    }
+}
+
+@tag("native")
+test "bundle files reject oversized bundle and missing required stderr" {
+    provide { std.sys.MemFs } {
+        let frames = io_sample_frames()
+        let big_stderr = std.bytes.of_str("01234567890123456789")
+        let _ = write_bundle("/b7", io_sample_server(), 1u64, io_code_exit(), false, frames.view_of(), big_stderr.view_of())?
+        assert bundle_load_fails("/b7", 10u64)
+        std.sys.Fs.remove("/b7/stderr.bin")?
+        assert bundle_load_fails("/b7", 65536u64)
+    }
+}
+
+@tag("native")
+test "bundle files accept missing stderr when manifest expects zero" {
+    provide { std.sys.MemFs } {
+        let frames = io_sample_frames()
+        let _ = write_bundle("/b8", io_sample_server(), 1u64, io_code_exit(), false, frames.view_of(), [])?
+        std.sys.Fs.remove("/b8/stderr.bin")?
+        let b = load_bundle("/b8", 65536u64)?
+        assert b.stderr.len() == 0u64
+    }
+}
+
+@tag("native")
+test "bundle files accept incomplete manifest and exit kinds" {
+    provide { std.sys.MemFs } {
+        let frames = io_sample_frames()
+        let _ = write_bundle("/b9", io_sample_server(), 1u64, ExitInfo { kind: .Signal, value: 9u64 }, true, frames.view_of(), [])?
+        let b = load_bundle("/b9", 65536u64)?
+        assert b.manifest.incomplete
+        assert b.manifest.exit.kind is .Signal
+        assert b.manifest.exit.value == 9u64
+    }
+}
+
+@tag("native")
+test "bundle files keep null protocol and unknown exit" {
+    provide { std.sys.MemFs } {
+        let frames = io_sample_frames()
+        let srv = ServerInfo { argv: ["x"], cwd: "", protocol_version: .None }
+        let _ = write_bundle("/b10", srv, 99u64, ExitInfo { kind: .Unknown, value: 0u64 }, false, frames.view_of(), [])?
+        let b = load_bundle("/b10", 65536u64)?
+        assert b.manifest.server.protocol_version is .None
+        assert b.manifest.exit.kind is .Unknown
+    }
+}

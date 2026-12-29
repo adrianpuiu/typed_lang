@@ -1,0 +1,679 @@
+namespace mcpcheck
+
+/// Bound on any rendered failure detail block (raw previews, JSON diff, stderr tail).
+pub const DEFAULT_DETAIL_BYTES: u64 = 8192u64
+
+/// One lockstep turn: the recorded client frame plus the contiguous recorded server frames
+/// observed before the next client frame.
+pub struct ReplayTurn {
+    pub index: u64
+    pub c2s: BundleFrame
+    pub s2c: Vec<BundleFrame>
+    pub request_preview: str
+}
+
+/// The replay contract derived from a recorded transcript: an optional prelude of server
+/// frames seen before the first client frame, then the turns.
+pub struct ReplayPlan {
+    pub prelude: Vec<BundleFrame>
+    pub turns: Vec<ReplayTurn>
+    pub total_frames: u64
+}
+
+/// What the shell should do next. `ReadServer` waits for one server frame,
+/// `WriteClient` sends one recorded client frame, `CloseAndDrain` closes the child's
+/// stdin and drains remaining output while waiting for exit, and `Done` stops.
+pub enum ReplayAction {
+    ReadServer { turn: i64, expected_seq: u64, deadline_ms: u64 }
+    WriteClient { turn: u64, raw: Vec<u8> }
+    CloseAndDrain { deadline_ms: u64 }
+    Done
+}
+
+/// First-divergence classification for a replay run.
+pub enum ReplayFailure {
+    FrameMismatch { turn: i64, seq: u64, expected: WireEvent, actual: WireEvent, request: str, json_diff: JsonDiff }
+    Timeout { turn: i64, expected_seq: Option<u64>, deadline_ms: u64 }
+    UnexpectedExit { turn: i64, expected_seq: Option<u64>, exit: ExitInfo, stderr_tail: str }
+    UnexpectedFrame { turn: i64, seq: u64, line: WireEvent }
+    ExitStatusMismatch { expected: ExitInfo, actual: ExitInfo }
+    MalformedBundle { reason: str }
+}
+
+pub fn ReplayFailure.failure_class(f: ReplayFailure) -> FailureClass {
+    match f {
+        .FrameMismatch { .. } => .FrameMismatch,
+        .Timeout { .. } => .Timeout,
+        .UnexpectedExit { .. } => .UnexpectedExit,
+        .UnexpectedFrame { .. } => .UnexpectedFrame,
+        .ExitStatusMismatch { .. } => .ExitStatusMismatch,
+        .MalformedBundle { .. } => .MalformedBundle,
+    }
+}
+
+priv fn option_seq_text(seq: Option<u64>) -> str {
+    match seq {
+        .Some(n) => {
+            let s: str = ""
+            s.push_u64(n)
+            s
+        },
+        .None => "none",
+    }
+}
+
+pub fn exit_info_text(e: ExitInfo) -> str {
+    let kind_text: str = e.kind.to_str()
+    let value_text: str = ""
+    value_text.push_u64(e.value)
+    "kind=${kind_text} value=${value_text}"
+}
+
+pub fn replay_failure_message(f: ReplayFailure) -> str {
+    match f {
+        .FrameMismatch { turn, seq, .. } => "frame mismatch at seq ${seq} (turn ${turn})",
+        .Timeout { turn, expected_seq, deadline_ms } => {
+            let seq_text: str = option_seq_text(expected_seq)
+            "timeout at turn ${turn} waiting for seq ${seq_text} (deadline ${deadline_ms} ms)"
+        },
+        .UnexpectedExit { turn, expected_seq, exit, .. } => {
+            let seq_text: str = option_seq_text(expected_seq)
+            let exit_text: str = exit_info_text(exit)
+            "server exited early at turn ${turn} before seq ${seq_text} (${exit_text})"
+        },
+        .UnexpectedFrame { turn, seq, .. } => "unexpected server frame at seq ${seq} (turn ${turn})",
+        .ExitStatusMismatch { expected, actual } => {
+            let want: str = exit_info_text(expected)
+            let got: str = exit_info_text(actual)
+            "exit status mismatch: expected ${want}, actual ${got}"
+        },
+        .MalformedBundle { reason } => "malformed bundle: ${reason}",
+    }
+}
+
+/// Bounded human-readable failure block: turn, sequence, request preview, raw expected and
+/// actual lines, the JSON field diff, and (when known) the exit status and stderr tail.
+pub fn replay_failure_details(f: ReplayFailure) -> str {
+    let out: str = ""
+    match f {
+        .FrameMismatch { turn, seq, expected, actual, request, json_diff } => {
+            let expected_preview: str = wire_preview(expected.raw.view_of(), 256u64)
+            let actual_preview: str = wire_preview(actual.raw.view_of(), 256u64)
+            out.push("turn: ${turn}\n")
+            out.push("seq: ${seq}\n")
+            out.push("request: ${request}\n")
+            out.push("expected: ${expected_preview}\n")
+            out.push("actual: ${actual_preview}\n")
+            let diff_text: str = format_json_diff(json_diff, expected.raw.view_of(), actual.raw.view_of())
+            out.push(diff_text)
+        },
+        .Timeout { turn, expected_seq, deadline_ms } => {
+            let seq_text: str = option_seq_text(expected_seq)
+            out.push("turn: ${turn}\n")
+            out.push("expected_seq: ${seq_text}\n")
+            out.push("deadline_ms: ${deadline_ms}\n")
+        },
+        .UnexpectedExit { turn, expected_seq, exit, stderr_tail } => {
+            let seq_text: str = option_seq_text(expected_seq)
+            let exit_text: str = exit_info_text(exit)
+            out.push("turn: ${turn}\n")
+            out.push("expected_seq: ${seq_text}\n")
+            out.push("exit: ${exit_text}\n")
+            if stderr_tail.len > 0u64 {
+                out.push("stderr tail:\n")
+                out.push(truncate_utf8(stderr_tail, DEFAULT_DETAIL_BYTES / 2u64))
+            }
+        },
+        .UnexpectedFrame { turn, seq, line } => {
+            let preview: str = wire_preview(line.raw.view_of(), 256u64)
+            out.push("turn: ${turn}\n")
+            out.push("seq: ${seq}\n")
+            out.push("bytes: ${preview}\n")
+        },
+        .ExitStatusMismatch { expected, actual } => {
+            let want: str = exit_info_text(expected)
+            let got: str = exit_info_text(actual)
+            out.push("expected exit: ${want}\n")
+            out.push("actual exit: ${got}\n")
+        },
+        .MalformedBundle { reason } => {
+            out.push("reason: ${reason}\n")
+        },
+    }
+    truncate_utf8(out, DEFAULT_DETAIL_BYTES)
+}
+
+/// Milliseconds left before `start_ns + timeout_ms` at `now_ns`, rounded up, and `0` once
+/// the deadline has passed. The shell uses this to keep every child wait bounded.
+pub fn remaining_timeout_ms(start_ns: u64, timeout_ms: u64, now_ns: u64) -> u64 {
+    if timeout_ms == 0u64 {
+        return 0u64
+    }
+    let deadline_ns: u64 = start_ns + timeout_ms * 1_000_000u64
+    if now_ns >= deadline_ns {
+        return 0u64
+    }
+    let left_ns: u64 = deadline_ns - now_ns
+    (left_ns + 999_999u64) / 1_000_000u64
+}
+
+/// Short `method=... id=...` preview of a recorded client frame, or a bounded escaped raw
+/// preview when the frame is not a JSON object with a method.
+pub fn request_preview(raw: [u8]) -> str {
+    let body: [u8] = json_body(raw)
+    if !std.bytes.is_valid_utf8(body) {
+        return wire_preview(body, 120u64)
+    }
+    let v: std.json.Value = try {
+        std.json.Value.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return wire_preview(body, 120u64),
+    }
+    match v {
+        .Object { .. } => {
+            let method: str = match v.get_view("method") {
+                .Some(mv) => match mv {
+                    .Str { value } => value.clone(),
+                    .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => "",
+                },
+                .None => "",
+            }
+            if method.len == 0u64 {
+                return wire_preview(body, 120u64)
+            }
+            let id_text: str = match v.get_view("id") {
+                .Some(iv) => iv.encode(),
+                .None => "<none>",
+            }
+            let id_bounded: str = truncate_utf8(id_text, 32u64)
+            "method=$method id=$id_bounded"
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => wire_preview(body, 120u64),
+    }
+}
+
+priv fn make_turn(index: u64, move c2s: BundleFrame, s2c: [BundleFrame]) -> ReplayTurn {
+    let frames: Vec<BundleFrame> = Vec.new()
+    for f in s2c {
+        frames.push(f.clone())
+    }
+    let preview: str = request_preview(c2s.raw.view_of())
+    ReplayTurn { index, c2s, s2c: frames, request_preview: preview }
+}
+
+/// Groups a validated transcript into the prelude plus turns. Client frames must carry
+/// replayable bytes (an overlong client frame was discarded at record time), and sequence
+/// numbers must be monotonic, otherwise the bundle cannot be replayed.
+pub fn build_plan(frames: [BundleFrame]) -> ReplayPlan fails { ReplayFailure } {
+    let prelude: Vec<BundleFrame> = Vec.new()
+    let turns: Vec<ReplayTurn> = Vec.new()
+    let seen_c2s: bool = false
+    let cur_c2s: BundleFrame = BundleFrame { seq: 0u64, dir: .C2S, offset_ns: 0u64, raw: Vec.new(), overlong: false }
+    let cur_s2c: Vec<BundleFrame> = Vec.new()
+    let expected_seq: u64 = 0u64
+    for f in frames {
+        if f.seq != expected_seq {
+            fail .MalformedBundle { reason: "non-monotonic frame sequence" }
+        }
+        expected_seq += 1u64
+        if f.dir is .C2S {
+            if f.overlong || f.raw.len() == 0u64 {
+                fail .MalformedBundle { reason: "client frame ${f.seq} has no replayable bytes" }
+            }
+            if seen_c2s {
+                turns.push(make_turn(turns.len(), cur_c2s.clone(), cur_s2c.view_of()))
+                cur_s2c = Vec.new()
+            } else {
+                seen_c2s = true
+            }
+            cur_c2s = f.clone()
+        } else {
+            if seen_c2s {
+                cur_s2c.push(f.clone())
+            } else {
+                prelude.push(f.clone())
+            }
+        }
+    }
+    if seen_c2s {
+        turns.push(make_turn(turns.len(), cur_c2s.clone(), cur_s2c.view_of()))
+    }
+    ReplayPlan { prelude, turns, total_frames: frames.len }
+}
+
+priv enum Phase {
+    Prelude { idx: u64 }
+    TurnClient { turn: u64 }
+    TurnServer { turn: u64, idx: u64 }
+    Shutdown
+    Done
+    Failed
+}
+
+pub struct ReplayMachine {
+    priv plan: ReplayPlan
+    priv phase: Phase
+    priv timeout_ms: u64
+    priv expected_exit: ExitInfo
+    priv compare_exit: bool
+}
+
+pub fn ReplayMachine.new(frames: [BundleFrame], expected_exit: ExitInfo, timeout_ms: u64) -> ReplayMachine fails { ReplayFailure } {
+    let plan: ReplayPlan = build_plan(frames)?
+    let phase: Phase = if plan.prelude.len() > 0u64 {
+        .Prelude { idx: 0u64 }
+    } else if plan.turns.len() > 0u64 {
+        .TurnClient { turn: 0u64 }
+    } else {
+        .Shutdown
+    }
+    let compare: bool = expected_exit.kind is .Code || expected_exit.kind is .Signal
+    ReplayMachine { plan, phase, timeout_ms, expected_exit, compare_exit: compare }
+}
+
+pub fn ReplayMachine.turn_count(m: ReplayMachine) -> u64 {
+    m.plan.turns.len()
+}
+
+pub fn ReplayMachine.is_done(m: ReplayMachine) -> bool {
+    m.phase is .Done
+}
+
+pub fn ReplayMachine.is_failed(m: ReplayMachine) -> bool {
+    m.phase is .Failed
+}
+
+pub fn ReplayMachine.action(m: ReplayMachine) -> ReplayAction {
+    match m.phase {
+        .Prelude { idx } => .ReadServer { turn: -1i64, expected_seq: m.plan.prelude[idx].seq, deadline_ms: m.timeout_ms },
+        .TurnClient { turn } => .WriteClient { turn, raw: m.plan.turns[turn].c2s.raw.clone() },
+        .TurnServer { turn, idx } => .ReadServer { turn: turn.to_i64(), expected_seq: m.plan.turns[turn].s2c[idx].seq, deadline_ms: m.timeout_ms },
+        .Shutdown => .CloseAndDrain { deadline_ms: m.timeout_ms },
+        .Done | .Failed => .Done,
+    }
+}
+
+priv fn clone_line(line: WireEvent) -> WireEvent {
+    WireEvent { raw: line.raw.clone(), overlong: line.overlong }
+}
+
+priv fn frames_match(expected: BundleFrame, actual: WireEvent) -> bool {
+    expected.raw == actual.raw && expected.overlong == actual.overlong
+}
+
+priv fn frame_mismatch(m: ReplayMachine, turn: i64, expected: BundleFrame, actual: WireEvent, request: str) -> ReplayFailure {
+    let diff: JsonDiff = diff_json_lines(expected.raw.view_of(), actual.raw.view_of())
+    .FrameMismatch {
+        turn,
+        seq: expected.seq,
+        expected: WireEvent { raw: expected.raw.clone(), overlong: expected.overlong },
+        actual: clone_line(actual),
+        request: request.clone(),
+        json_diff: diff,
+    }
+}
+
+priv fn advance_after_turn(mut m: ReplayMachine, turn: u64) {
+    let next: u64 = turn + 1u64
+    if next < m.plan.turns.len() {
+        m.phase = .TurnClient { turn: next }
+    } else {
+        m.phase = .Shutdown
+    }
+}
+
+pub fn ReplayMachine.on_client_written(mut m: ReplayMachine) {
+    match m.phase {
+        .TurnClient { turn } => {
+            if m.plan.turns[turn].s2c.len() == 0u64 {
+                advance_after_turn(mut m, turn)
+            } else {
+                m.phase = .TurnServer { turn, idx: 0u64 }
+            }
+        },
+        _ => (),
+    }
+}
+
+pub fn ReplayMachine.on_server_frame(mut m: ReplayMachine, line: WireEvent) -> Option<ReplayFailure> {
+    match m.phase {
+        .Prelude { idx } => {
+            let expected: BundleFrame = m.plan.prelude[idx].clone()
+            if frames_match(expected, line) {
+                let next: u64 = idx + 1u64
+                if next >= m.plan.prelude.len() {
+                    if m.plan.turns.len() > 0u64 {
+                        m.phase = .TurnClient { turn: 0u64 }
+                    } else {
+                        m.phase = .Shutdown
+                    }
+                } else {
+                    m.phase = .Prelude { idx: next }
+                }
+                return .None
+            }
+            m.phase = .Failed
+            return .Some(frame_mismatch(m, -1i64, expected, line, ""))
+        },
+        .TurnServer { turn, idx } => {
+            let expected: BundleFrame = m.plan.turns[turn].s2c[idx].clone()
+            if frames_match(expected, line) {
+                let next: u64 = idx + 1u64
+                if next >= m.plan.turns[turn].s2c.len() {
+                    advance_after_turn(mut m, turn)
+                } else {
+                    m.phase = .TurnServer { turn, idx: next }
+                }
+                return .None
+            }
+            let turn_text: i64 = turn.to_i64()
+            let request: str = m.plan.turns[turn].request_preview.clone()
+            m.phase = .Failed
+            return .Some(frame_mismatch(m, turn_text, expected, line, request))
+        },
+        .TurnClient { turn } => {
+            let seq: u64 = m.plan.turns[turn].c2s.seq
+            let turn_text: i64 = turn.to_i64()
+            m.phase = .Failed
+            return .Some(.UnexpectedFrame { turn: turn_text, seq, line: clone_line(line) })
+        },
+        .Shutdown => {
+            let seq: u64 = m.plan.total_frames
+            let turn_text: i64 = m.plan.turns.len().to_i64()
+            m.phase = .Failed
+            return .Some(.UnexpectedFrame { turn: turn_text, seq, line: clone_line(line) })
+        },
+        .Done | .Failed => .None,
+    }
+}
+
+pub fn ReplayMachine.on_timeout(mut m: ReplayMachine, deadline_ms: u64) -> ReplayFailure {
+    match m.phase {
+        .Prelude { idx } => {
+            let seq: u64 = m.plan.prelude[idx].seq
+            m.phase = .Failed
+            .Timeout { turn: -1i64, expected_seq: .Some(seq), deadline_ms }
+        },
+        .TurnServer { turn, idx } => {
+            let seq: u64 = m.plan.turns[turn].s2c[idx].seq
+            let turn_text: i64 = turn.to_i64()
+            m.phase = .Failed
+            .Timeout { turn: turn_text, expected_seq: .Some(seq), deadline_ms }
+        },
+        .TurnClient { turn } => {
+            let seq: u64 = m.plan.turns[turn].c2s.seq
+            let turn_text: i64 = turn.to_i64()
+            m.phase = .Failed
+            .Timeout { turn: turn_text, expected_seq: .Some(seq), deadline_ms }
+        },
+        .Shutdown => {
+            let turn_text: i64 = m.plan.turns.len().to_i64()
+            m.phase = .Failed
+            .Timeout { turn: turn_text, expected_seq: .None, deadline_ms }
+        },
+        .Done | .Failed => .Timeout { turn: 0i64, expected_seq: .None, deadline_ms },
+    }
+}
+
+priv fn exit_matches(a: ExitInfo, b: ExitInfo) -> bool {
+    a.kind == b.kind && a.value == b.value
+}
+
+/// Sequence number reported when the server exits while a turn is still pending: the first
+/// expected server frame of that turn when there is one, otherwise the client frame itself.
+priv fn pending_exit_seq(m: ReplayMachine, turn: u64) -> u64 {
+    let s2c: Vec<BundleFrame> = m.plan.turns[turn].s2c
+    if s2c.len() > 0u64 {
+        s2c[0].seq
+    } else {
+        m.plan.turns[turn].c2s.seq
+    }
+}
+
+pub fn ReplayMachine.on_exit(mut m: ReplayMachine, actual: ExitInfo, stderr_tail: str) -> Option<ReplayFailure> {
+    match m.phase {
+        .Shutdown => {
+            if m.compare_exit && !exit_matches(m.expected_exit, actual) {
+                m.phase = .Failed
+                return .Some(.ExitStatusMismatch { expected: m.expected_exit, actual })
+            }
+            m.phase = .Done
+            .None
+        },
+        .Prelude { idx } => {
+            let seq: u64 = m.plan.prelude[idx].seq
+            m.phase = .Failed
+            .Some(.UnexpectedExit { turn: -1i64, expected_seq: .Some(seq), exit: actual, stderr_tail: stderr_tail.clone() })
+        },
+        .TurnServer { turn, idx } => {
+            let seq: u64 = m.plan.turns[turn].s2c[idx].seq
+            let turn_text: i64 = turn.to_i64()
+            m.phase = .Failed
+            .Some(.UnexpectedExit { turn: turn_text, expected_seq: .Some(seq), exit: actual, stderr_tail: stderr_tail.clone() })
+        },
+        .TurnClient { turn } => {
+            let seq: u64 = pending_exit_seq(m, turn)
+            let turn_text: i64 = turn.to_i64()
+            m.phase = .Failed
+            .Some(.UnexpectedExit { turn: turn_text, expected_seq: .Some(seq), exit: actual, stderr_tail: stderr_tail.clone() })
+        },
+        .Done | .Failed => .None,
+    }
+}
+
+/// A client-frame write failed (broken pipe): the server is gone, so classify the exit at
+/// the pending turn instead of letting the harness trap.
+pub fn ReplayMachine.on_write_failed(mut m: ReplayMachine, exit: ExitInfo, stderr_tail: str) -> ReplayFailure {
+    match m.phase {
+        .TurnClient { turn } => {
+            let seq: u64 = pending_exit_seq(m, turn)
+            let turn_text: i64 = turn.to_i64()
+            m.phase = .Failed
+            .UnexpectedExit { turn: turn_text, expected_seq: .Some(seq), exit, stderr_tail: stderr_tail.clone() }
+        },
+        _ => {
+            m.phase = .Failed
+            .UnexpectedExit { turn: 0i64, expected_seq: .None, exit, stderr_tail: stderr_tail.clone() }
+        },
+    }
+}
+
+/// Harness/configuration error while running a replay (bundle, spawn, or transport failure):
+/// the CLI maps this to exit code 2 rather than a server finding.
+pub struct ReplayRunError {
+    pub message: str
+}
+
+priv fn replay_io_fail(e: std.sys.IoError) -> ReplayRunError {
+    ReplayRunError { message: io_error_text(e) }
+}
+
+/// Closes the child's stdin, drains remaining stdout until EOF or the deadline, then compares
+/// the recorded exit status. Any extra frame is an `UnexpectedFrame`.
+priv fn drain_and_finish(mut m: ReplayMachine, mut t: Transport, deadline_ms: u64) -> Option<ReplayFailure> needs { std.sys.Process } fails { ReplayRunError } {
+    t.close_stdin()
+    let start_ns: u64 = std.perf.now_ns()
+    loop {
+        let now_ns: u64 = std.perf.now_ns()
+        let left_ms: u64 = remaining_timeout_ms(start_ns, deadline_ms, now_ns)
+        if left_ms == 0u64 {
+            return .Some(m.on_timeout(deadline_ms))
+        }
+        let outcome: EventOutcome = try {
+            t.next_event(left_ms)?
+        } catch {
+            e => fail replay_io_fail(e),
+        }
+        match outcome {
+            .Event(ev) => match m.on_server_frame(ev) {
+                .Some(f) => return .Some(f),
+                .None => (),
+            },
+            .Eof => {
+                let exit: Option<ExitInfo> = try {
+                    t.wait_exit(left_ms)?
+                } catch {
+                    e => fail replay_io_fail(e),
+                }
+                match exit {
+                    .Some(info) => return m.on_exit(info, t.stderr_tail(DEFAULT_DETAIL_BYTES)),
+                    .None => return .Some(m.on_timeout(deadline_ms)),
+                }
+            },
+            .TimedOut => {
+                let exit: Option<ExitInfo> = try {
+                    t.wait_exit(0u64)?
+                } catch {
+                    e => fail replay_io_fail(e),
+                }
+                match exit {
+                    .Some(info) => return m.on_exit(info, t.stderr_tail(DEFAULT_DETAIL_BYTES)),
+                    .None => return .Some(m.on_timeout(deadline_ms)),
+                }
+            },
+        }
+    }
+}
+
+priv enum SessionOutcome {
+    Pass
+    Failed(ReplayFailure)
+}
+
+/// Drives the replay machine against the transport until it finishes, diverges, or a harness
+/// error occurs. The transport stays owned by the caller, which consumes it afterwards.
+priv fn replay_session(
+    mut machine: ReplayMachine,
+    mut t: Transport,
+    timeout_ms: u64,
+) -> SessionOutcome needs { std.sys.Process } fails { ReplayRunError } {
+    loop {
+        match machine.action() {
+            .Done => return .Pass,
+            .ReadServer { deadline_ms, .. } => {
+                let outcome: EventOutcome = try {
+                    t.next_event(deadline_ms)?
+                } catch {
+                    e => fail replay_io_fail(e),
+                }
+                match outcome {
+                    .Event(ev) => match machine.on_server_frame(ev) {
+                        .Some(f) => return .Failed(f),
+                        .None => (),
+                    },
+                    .Eof => {
+                        let exit: Option<ExitInfo> = try {
+                            t.wait_exit(deadline_ms)?
+                        } catch {
+                            e => fail replay_io_fail(e),
+                        }
+                        match exit {
+                            .Some(info) => match machine.on_exit(info, t.stderr_tail(DEFAULT_DETAIL_BYTES)) {
+                                .Some(f) => return .Failed(f),
+                                .None => (),
+                            },
+                            .None => return .Failed(machine.on_timeout(deadline_ms)),
+                        }
+                    },
+                    .TimedOut => return .Failed(machine.on_timeout(deadline_ms)),
+                }
+            },
+            .WriteClient { raw, .. } => {
+                let write_err: Option<std.sys.IoError> = try {
+                    t.write_client(raw.view_of())?
+                    Option<std.sys.IoError>.None
+                } catch {
+                    e => Option<std.sys.IoError>.Some(e),
+                }
+                match write_err {
+                    .None => machine.on_client_written(),
+                    .Some(e) => {
+                        if !(e.kind is .BrokenPipe) {
+                            fail replay_io_fail(e)
+                        }
+                        let exit: Option<ExitInfo> = try {
+                            t.wait_exit(timeout_ms)?
+                        } catch {
+                            e2 => fail replay_io_fail(e2),
+                        }
+                        match exit {
+                            .Some(info) => return .Failed(machine.on_write_failed(info, t.stderr_tail(DEFAULT_DETAIL_BYTES))),
+                            .None => fail replay_io_fail(e),
+                        }
+                    },
+                }
+            },
+            .CloseAndDrain { deadline_ms } => {
+                match drain_and_finish(mut machine, mut t, deadline_ms)? {
+                    .Some(f) => return .Failed(f),
+                    .None => return .Pass,
+                }
+            },
+        }
+    }
+}
+
+/// Replays `bundle_dir` against `server` with a per-turn `timeout_ms` deadline and answers one
+/// result: pass, or the first divergence classified by the replay machine. Bundle, spawn, and
+/// transport problems fail with `ReplayRunError` (exit 2), not as server findings.
+pub fn run_replay(
+    bundle_dir: str,
+    server: ServerInfo,
+    timeout_ms: u64,
+    max_bundle_bytes: u64,
+) -> Result needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ReplayRunError } {
+    let start_ns: u64 = std.perf.now_ns()
+    let bundle: Bundle = try {
+        load_bundle(bundle_dir, max_bundle_bytes)?
+    } catch {
+        BundleError { message } => fail ReplayRunError { message: "bundle: $message" },
+    }
+    let machine: ReplayMachine = try {
+        ReplayMachine.new(bundle.frames.view_of(), bundle.manifest.exit, timeout_ms)?
+    } catch {
+        f => fail ReplayRunError { message: replay_failure_message(f) },
+    }
+    let protocol: str = match bundle.manifest.server.protocol_version {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+    let t: Transport = try {
+        Transport.spawn(server.argv.view_of(), server.cwd, mcp.DEFAULT_MAX_MESSAGE_BYTES, DEFAULT_STDERR_CAPTURE_BYTES)?
+    } catch {
+        e => fail replay_io_fail(e),
+    }
+    let outcome: SessionOutcome = try {
+        replay_session(mut machine, mut t, timeout_ms)?
+    } catch {
+        e => {
+            t.abort()
+            fail e
+        },
+    }
+    let end_ns: u64 = std.perf.now_ns()
+    let duration_ms: u64 = (end_ns - start_ns) / 1_000_000u64
+    match outcome {
+        .Failed(f) => {
+            let tail: str = t.stderr_tail(DEFAULT_DETAIL_BYTES)
+            let details: str = replay_failure_details(f)
+            if tail.len > 0u64 && !(f.failure_class() is .UnexpectedExit) {
+                details.push("stderr tail:\n")
+                details.push(truncate_utf8(tail, DEFAULT_DETAIL_BYTES / 2u64))
+            }
+            t.abort()
+            Result.fail("replay", "replay", protocol, duration_ms, f.failure_class(), replay_failure_message(f), details)
+        },
+        .Pass => {
+            let exit: ExitInfo = try {
+                t.close_exit()?
+            } catch {
+                e => fail replay_io_fail(e),
+            }
+            if !machine.is_done() {
+                let f: ReplayFailure = machine.on_exit(exit, "") ?? .MalformedBundle { reason: "replay finished without an exit comparison" }
+                return Result.fail("replay", "replay", protocol, duration_ms, f.failure_class(), replay_failure_message(f), replay_failure_details(f))
+            }
+            Result.pass("replay", "replay", protocol, duration_ms)
+        },
+    }
+}

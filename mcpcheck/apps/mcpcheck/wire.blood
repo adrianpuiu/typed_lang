@@ -1,0 +1,142 @@
+namespace mcpcheck
+
+@derive(Eq, Show)
+pub struct WireEvent {
+    pub raw: Vec<u8>
+    pub overlong: bool
+}
+
+pub struct RawFramer {
+    priv buf: Vec<u8>
+    priv discarding: bool
+    priv max_line_bytes: u64
+}
+
+pub fn RawFramer.new(max_line_bytes: u64) -> RawFramer fails { std.Malformed } {
+    if max_line_bytes == 0u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    RawFramer {
+        buf: Vec.new(),
+        discarding: false,
+        max_line_bytes,
+    }
+}
+
+pub fn RawFramer.max_line_bytes(f: RawFramer) -> u64 {
+    f.max_line_bytes
+}
+
+pub fn RawFramer.feed(mut f: RawFramer, chunk: [u8]) -> Vec<WireEvent> {
+    let events: Vec<WireEvent> = Vec.new()
+    for i in 0..chunk.len {
+        let b: u8 = chunk[i]
+        if f.discarding {
+            if b == '\n' {
+                f.discarding = false
+                events.push(WireEvent { raw: Vec.new(), overlong: true })
+            }
+            continue
+        }
+        f.buf.push(b)
+        if b == '\n' {
+            emit_buffered(mut f, mut events)
+            f.buf.clear()
+            continue
+        }
+        let n: u64 = f.buf.len()
+        let max: u64 = f.max_line_bytes
+        if n > max + 1u64 || (n == max + 1u64 && b != '\r') {
+            f.buf.clear()
+            f.discarding = true
+        }
+    }
+    events
+}
+
+pub fn RawFramer.finish(mut f: RawFramer) -> Vec<WireEvent> {
+    let events: Vec<WireEvent> = Vec.new()
+    if f.discarding {
+        f.discarding = false
+        f.buf.clear()
+        events.push(WireEvent { raw: Vec.new(), overlong: true })
+        return events
+    }
+    if f.buf.len() > 0u64 {
+        let n: u64 = f.buf.len()
+        let has_cr: bool = f.buf[n - 1u64] == '\r'
+        let eff: u64 = if has_cr { n - 1u64 } else { n }
+        if eff > f.max_line_bytes {
+            f.buf.clear()
+            events.push(WireEvent { raw: Vec.new(), overlong: true })
+            return events
+        }
+        let raw: [u8] = f.buf.view_of()
+        if is_blank(raw[0..eff]) {
+            f.buf.clear()
+            return events
+        }
+        events.push(WireEvent { raw: f.buf.clone(), overlong: false })
+        f.buf.clear()
+    }
+    events
+}
+
+priv fn is_blank(bytes: [u8]) -> bool {
+    for i in 0..bytes.len {
+        let b: u8 = bytes[i]
+        if b != ' ' && b != '\t' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn emit_buffered(mut f: RawFramer, mut events: Vec<WireEvent>) {
+    let n: u64 = f.buf.len()
+    // n >= 1 because a '\n' was just appended.
+    let eff: u64 = n - 1u64
+    if eff > 0u64 && f.buf[eff - 1u64] == '\r' {
+        eff -= 1u64
+    }
+    if eff > f.max_line_bytes {
+        f.buf.clear()
+        events.push(WireEvent { raw: Vec.new(), overlong: true })
+        return
+    }
+    let raw: [u8] = f.buf.view_of()
+    if is_blank(raw[0..eff]) {
+        return
+    }
+    events.push(WireEvent { raw: f.buf.clone(), overlong: false })
+}
+
+/// Returns the line bytes without a trailing LF, CRLF, or lone trailing CR.
+pub fn json_body(raw: [u8]) -> [u8] from { raw } {
+    let end: u64 = raw.len
+    if end > 0u64 && raw[end - 1u64] == '\n' {
+        let e2: u64 = end - 1u64
+        if e2 > 0u64 && raw[e2 - 1u64] == '\r' {
+            return raw[0..e2 - 1u64]
+        }
+        return raw[0..e2]
+    }
+    if end > 0u64 && raw[end - 1u64] == '\r' {
+        return raw[0..end - 1u64]
+    }
+    raw
+}
+
+/// True when the raw wire line is valid UTF-8 and a single JSON object.
+pub fn line_is_valid_json_object(raw: [u8]) -> bool {
+    let body: [u8] = json_body(raw)
+    if !std.bytes.is_valid_utf8(body) {
+        return false
+    }
+    let parsed = try {
+        std.json.Value.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    parsed is .Object
+}

@@ -1,0 +1,383 @@
+namespace mcpcheck
+
+/// Client identity mcpcheck advertises in `initialize` and modern `_meta`.
+pub const CLIENT_NAME: str = "mcpcheck"
+/// Version of the mcpcheck tool itself.
+pub const CLIENT_VERSION: str = "0.1.0"
+
+/// Handshake-era `initialize` request for `version` with the mcpcheck client identity.
+/// Returns the exact wire line including the trailing newline.
+pub fn initialize_request(version: mcp.Version, id: i64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", jsonrpc.VERSION)
+    w.field_i64("id", id)
+    w.field_str("method", "initialize")
+    w.key("params")
+    w.begin_object()
+    w.field_str("protocolVersion", version.to_str())
+    w.key("capabilities")
+    w.begin_object()
+    w.end_object()
+    w.key("clientInfo")
+    w.begin_object()
+    w.field_str("name", CLIENT_NAME)
+    w.field_str("version", CLIENT_VERSION)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    let text: str = w.finish()
+    text.push("\n")
+    text
+}
+
+/// `notifications/initialized` notification line (no id, no response expected).
+pub fn initialized_notification() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", jsonrpc.VERSION)
+    w.field_str("method", "notifications/initialized")
+    w.end_object()
+    let text: str = w.finish()
+    text.push("\n")
+    text
+}
+
+/// `tools/list` request line.
+pub fn tools_list_request(id: i64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", jsonrpc.VERSION)
+    w.field_i64("id", id)
+    w.field_str("method", "tools/list")
+    w.end_object()
+    let text: str = w.finish()
+    text.push("\n")
+    text
+}
+
+/// `ping` request line.
+pub fn ping_request(id: i64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", jsonrpc.VERSION)
+    w.field_i64("id", id)
+    w.field_str("method", "ping")
+    w.end_object()
+    let text: str = w.finish()
+    text.push("\n")
+    text
+}
+
+/// Request line with the reserved unknown method `mcpcheck/unknown`.
+pub fn unknown_method_request(id: i64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", jsonrpc.VERSION)
+    w.field_i64("id", id)
+    w.field_str("method", "mcpcheck/unknown")
+    w.end_object()
+    let text: str = w.finish()
+    text.push("\n")
+    text
+}
+
+/// `tools/call` request line. `arguments` is raw JSON text inserted verbatim as the
+/// `params.arguments` member, or omitted when `.None`; invalid JSON fails with `std.json.Bad`.
+pub fn tools_call_request(id: i64, name: str, arguments: Option<str>) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", jsonrpc.VERSION)
+    w.field_i64("id", id)
+    w.field_str("method", "tools/call")
+    w.key("params")
+    w.begin_object()
+    w.field_str("name", name)
+    match arguments {
+        .Some(raw) => w.field_raw("arguments", raw)?,
+        .None => (),
+    }
+    w.end_object()
+    w.end_object()
+    let text: str = w.finish()
+    text.push("\n")
+    text
+}
+
+/// The malformed JSON line used by the parse-error conformance check.
+pub fn malformed_json_line() -> str {
+    "{\n"
+}
+
+/// Parses one response line as a JSON object, or `.None` when it is not valid JSON
+/// or not an object.
+pub fn parse_response_object(line: str) -> Option<std.json.Value> {
+    let v: std.json.Value = try {
+        std.json.Value.parse(line)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if v is .Object { .. } {
+        .Some(v)
+    } else {
+        .None
+    }
+}
+
+/// True when the `jsonrpc` member is exactly `"2.0"`.
+pub fn response_jsonrpc_ok(v: std.json.Value) -> bool {
+    match v.get_view("jsonrpc") {
+        .Some(jv) => match jv {
+            .Str { value } => value == jsonrpc.VERSION,
+            .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => false,
+        },
+        .None => false,
+    }
+}
+
+/// True when the response `id` is present and equals the numeric request `id`.
+pub fn response_id_strict(v: std.json.Value, id: i64) -> bool {
+    match v.get_view("id") {
+        .Some(iv) => match iv.as_i64() {
+            .Some(n) => n == id,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+/// True when the response `id` is absent, `null`, or equals the request `id`: the 2025-11-25
+/// server may omit the id on some error responses.
+pub fn response_id_lenient(v: std.json.Value, id: i64) -> bool {
+    match v.get_view("id") {
+        .Some(iv) => match iv {
+            .Null => true,
+            .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } | .Object { .. } => match iv.as_i64() {
+                .Some(n) => n == id,
+                .None => false,
+            },
+        },
+        .None => true,
+    }
+}
+
+/// The `error.code` integer when the response has an `error` object with a numeric code.
+pub fn response_error_code(v: std.json.Value) -> Option<i64> {
+    match v.get_view("error") {
+        .Some(ev) => match ev.get_view("code") {
+            .Some(cv) => cv.as_i64(),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// An owned copy of the `result` member when present.
+pub fn response_result(v: std.json.Value) -> Option<std.json.Value> {
+    let result: std.json.Value = try {
+        v.get("result")?
+    } catch {
+        NotFound { .. } => return .None,
+    }
+    .Some(result)
+}
+
+/// Modern-era (`2026-07-28`) request line carrying the required `_meta` fields.
+pub fn modern_request(id: i64, method: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", jsonrpc.VERSION)
+    w.field_i64("id", id)
+    w.field_str("method", method)
+    w.key("params")
+    w.begin_object()
+    w.key("_meta")
+    w.begin_object()
+    w.field_str("io.modelcontextprotocol/protocolVersion", "2026-07-28")
+    w.key("io.modelcontextprotocol/clientCapabilities")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    let text: str = w.finish()
+    text.push("\n")
+    text
+}
+
+/// Modern-era `tools/list` request line.
+pub fn modern_tools_list_request(id: i64) -> str {
+    modern_request(id, "tools/list")
+}
+
+/// Modern-era request line with the reserved unknown method.
+pub fn modern_unknown_method_request(id: i64) -> str {
+    modern_request(id, "mcpcheck/unknown")
+}
+
+/// Request line with `"id": null` (invalid JSON-RPC request for MCP).
+pub fn invalid_request_id_null() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", jsonrpc.VERSION)
+    w.key("id")
+    w.null()
+    w.field_str("method", "tools/list")
+    w.end_object()
+    let text: str = w.finish()
+    text.push("\n")
+    text
+}
+
+/// A JSON-RPC batch array (batching is not part of this MCP surface).
+pub fn batch_request() -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    w.begin_object()
+    w.field_str("jsonrpc", jsonrpc.VERSION)
+    w.field_i64("id", 1)
+    w.field_str("method", "tools/list")
+    w.end_object()
+    w.end_array()
+    let text: str = w.finish()
+    text.push("\n")
+    text
+}
+
+/// `tools/call` with a non-object `params` array (invalid params).
+pub fn tools_call_non_object_params_request(id: i64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", jsonrpc.VERSION)
+    w.field_i64("id", id)
+    w.field_str("method", "tools/call")
+    w.key("params")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    let text: str = w.finish()
+    text.push("\n")
+    text
+}
+
+/// A wire line containing invalid UTF-8 inside a JSON string, as raw bytes.
+pub fn bad_utf8_request_line() -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    v.push_bytes(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\",\"x\":\""))
+    v.push(0xFFu8)
+    v.push_bytes(std.bytes.of_str("\"}\n"))
+    v
+}
+
+/// A valid JSON request line longer than `mcp.DEFAULT_MAX_MESSAGE_BYTES`.
+pub fn oversized_request_line() -> str {
+    let filler_len: u64 = mcp.DEFAULT_MAX_MESSAGE_BYTES + 64u64
+    let filler: str = std.text.repeat("a", filler_len)
+    let out = std.bytes.Bytes.with_capacity(filler_len + 96u64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\",\"x\":\"")
+    out.push_str(filler)
+    out.push_str("\"}\n")
+    out.into_str_lossy()
+}
+
+/// Modern-era request with an explicit `_meta` protocol version (used to request an
+/// unsupported revision) and complete client capabilities.
+pub fn modern_request_with_protocol_version(id: i64, method: str, protocol_version: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", jsonrpc.VERSION)
+    w.field_i64("id", id)
+    w.field_str("method", method)
+    w.key("params")
+    w.begin_object()
+    w.key("_meta")
+    w.begin_object()
+    w.field_str("io.modelcontextprotocol/protocolVersion", protocol_version)
+    w.key("io.modelcontextprotocol/clientCapabilities")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    let text: str = w.finish()
+    text.push("\n")
+    text
+}
+
+/// Modern-era request whose `_meta` carries only the protocol version (missing the required
+/// client capabilities member).
+pub fn modern_request_missing_client_capabilities(id: i64, method: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", jsonrpc.VERSION)
+    w.field_i64("id", id)
+    w.field_str("method", method)
+    w.key("params")
+    w.begin_object()
+    w.key("_meta")
+    w.begin_object()
+    w.field_str("io.modelcontextprotocol/protocolVersion", "2026-07-28")
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    let text: str = w.finish()
+    text.push("\n")
+    text
+}
+
+/// Modern-era `server/discover` request line.
+pub fn modern_discover_request(id: i64) -> str {
+    modern_request(id, "server/discover")
+}
+
+/// Modern-era `tools/call` request with a params object that omits the required `name`
+/// member (invalid params). A non-object `params` array cannot carry the modern `_meta`
+/// member, so the stateless era probes invalid params through a missing required field.
+pub fn modern_tools_call_invalid_params_request(id: i64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", jsonrpc.VERSION)
+    w.field_i64("id", id)
+    w.field_str("method", "tools/call")
+    w.key("params")
+    w.begin_object()
+    w.key("_meta")
+    w.begin_object()
+    w.field_str("io.modelcontextprotocol/protocolVersion", "2026-07-28")
+    w.key("io.modelcontextprotocol/clientCapabilities")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    let text: str = w.finish()
+    text.push("\n")
+    text
+}
+
+/// Modern-era `tools/call` request line with raw `arguments` JSON inside `params` plus the
+/// required modern `_meta` members.
+pub fn modern_tools_call_request(id: i64, name: str, arguments_json: str) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", jsonrpc.VERSION)
+    w.field_i64("id", id)
+    w.field_str("method", "tools/call")
+    w.key("params")
+    w.begin_object()
+    w.field_str("name", name)
+    w.key("arguments")
+    w.raw(arguments_json)?
+    w.key("_meta")
+    w.begin_object()
+    w.field_str("io.modelcontextprotocol/protocolVersion", "2026-07-28")
+    w.key("io.modelcontextprotocol/clientCapabilities")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    let text: str = w.finish()
+    text.push("\n")
+    text
+}

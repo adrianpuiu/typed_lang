@@ -1,0 +1,424 @@
+namespace mcpcheck
+
+priv fn frame(seq: u64, dir: FrameDir, text: str) -> BundleFrame {
+    BundleFrame { seq, dir, offset_ns: 0u64, raw: std.bytes.of_str(text), overlong: false }
+}
+
+priv fn event(text: str) -> WireEvent {
+    WireEvent { raw: std.bytes.of_str(text), overlong: false }
+}
+
+priv fn code_exit(value: u64) -> ExitInfo {
+    ExitInfo { kind: .Code, value }
+}
+
+priv fn sample_transcript() -> Vec<BundleFrame> {
+    let fs: Vec<BundleFrame> = Vec.new()
+    fs.push(frame(0u64, .S2C, "banner\n"))
+    fs.push(frame(1u64, .C2S, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n"))
+    fs.push(frame(2u64, .S2C, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\"}}\n"))
+    fs.push(frame(3u64, .S2C, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n"))
+    fs.push(frame(4u64, .C2S, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"))
+    fs.push(frame(5u64, .C2S, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n"))
+    fs.push(frame(6u64, .S2C, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}\n"))
+    fs.push(frame(7u64, .C2S, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\"}}\n"))
+    fs.push(frame(8u64, .S2C, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[]}}\n"))
+    fs
+}
+
+priv fn machine(frames: [BundleFrame]) -> ReplayMachine fails { ReplayFailure } {
+    ReplayMachine.new(frames, code_exit(0u64), 5000u64)?
+}
+
+priv fn machine_new_failure(frames: [BundleFrame]) -> Option<ReplayFailure> {
+    let failed: Option<ReplayFailure> = try {
+        let _ = ReplayMachine.new(frames, code_exit(0u64), 5000u64)?
+        Option<ReplayFailure>.None
+    } catch {
+        u => Option<ReplayFailure>.Some(u),
+    }
+    failed
+}
+
+test "replay plan groups prelude and turns with request previews" {
+    let frames = sample_transcript()
+    let plan = build_plan(frames.view_of())?
+    assert plan.total_frames == 9u64
+    assert plan.prelude.len() == 1u64
+    assert plan.prelude[0].seq == 0u64
+    assert plan.turns.len() == 4u64
+    assert plan.turns[0].index == 0u64
+    assert plan.turns[0].c2s.seq == 1u64
+    assert plan.turns[0].s2c.len() == 2u64
+    assert plan.turns[0].s2c[0].seq == 2u64
+    assert plan.turns[0].s2c[1].seq == 3u64
+    assert plan.turns[1].c2s.seq == 4u64
+    assert plan.turns[1].s2c.len() == 0u64
+    assert plan.turns[2].c2s.seq == 5u64
+    assert plan.turns[2].s2c.len() == 1u64
+    assert plan.turns[3].c2s.seq == 7u64
+    assert plan.turns[3].s2c.len() == 1u64
+    assert plan.turns[0].request_preview == "method=initialize id=1"
+    assert plan.turns[1].request_preview == "method=notifications/initialized id=<none>"
+    assert plan.turns[2].request_preview == "method=tools/list id=2"
+    assert plan.turns[3].request_preview == "method=tools/call id=3"
+}
+
+test "replay plan rejects non-monotonic and replay-hostile client frames" {
+    let ordered: Vec<BundleFrame> = Vec.new()
+    ordered.push(frame(0u64, .C2S, "a\n"))
+    assert machine_new_failure(ordered.view_of()) is .None
+
+    let skipped: Vec<BundleFrame> = Vec.new()
+    skipped.push(frame(1u64, .C2S, "a\n"))
+    assert machine_new_failure(skipped.view_of()) is .Some(.MalformedBundle { .. })
+
+    let overlong: Vec<BundleFrame> = Vec.new()
+    overlong.push(BundleFrame { seq: 0u64, dir: .C2S, offset_ns: 0u64, raw: Vec.new(), overlong: true })
+    assert machine_new_failure(overlong.view_of()) is .Some(.MalformedBundle { .. })
+
+    let empty: Vec<BundleFrame> = Vec.new()
+    empty.push(BundleFrame { seq: 0u64, dir: .C2S, offset_ns: 0u64, raw: Vec.new(), overlong: false })
+    assert machine_new_failure(empty.view_of()) is .Some(.MalformedBundle { .. })
+}
+
+test "replay lockstep happy path matches exact bytes and finishes clean" {
+    let frames = sample_transcript()
+    let m = machine(frames.view_of())?
+
+    match m.action() {
+        .ReadServer { turn, expected_seq, deadline_ms } => {
+            assert turn == -1i64
+            assert expected_seq == 0u64
+            assert deadline_ms == 5000u64
+        },
+        _ => assert false,
+    }
+    assert m.on_server_frame(event("banner\n")) is .None
+
+    match m.action() {
+        .WriteClient { turn, raw } => {
+            assert turn == 0u64
+            assert raw == std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
+        },
+        _ => assert false,
+    }
+    m.on_client_written()
+    assert m.action() is .ReadServer { .. }
+    assert m.on_server_frame(event("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\"}}\n")) is .None
+    assert m.on_server_frame(event("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n")) is .None
+
+    match m.action() {
+        .WriteClient { turn, .. } => assert turn == 1u64,
+        _ => assert false,
+    }
+    m.on_client_written()
+    match m.action() {
+        .WriteClient { turn, .. } => assert turn == 2u64,
+        _ => assert false,
+    }
+    m.on_client_written()
+    assert m.on_server_frame(event("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}\n")) is .None
+
+    match m.action() {
+        .WriteClient { turn, .. } => assert turn == 3u64,
+        _ => assert false,
+    }
+    m.on_client_written()
+    assert m.on_server_frame(event("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[]}}\n")) is .None
+
+    match m.action() {
+        .CloseAndDrain { deadline_ms } => assert deadline_ms == 5000u64,
+        _ => assert false,
+    }
+    assert m.on_exit(code_exit(0u64), "") is .None
+    assert m.is_done()
+    assert m.action() is .Done
+}
+
+test "replay preserves crlf bytes and flags mismatches on terminator drift" {
+    let frames: Vec<BundleFrame> = Vec.new()
+    frames.push(frame(0u64, .C2S, "req\n"))
+    frames.push(frame(1u64, .S2C, "res\r\n"))
+    let m = machine(frames.view_of())?
+    m.on_client_written()
+    assert m.on_server_frame(event("res\r\n")) is .None
+    assert m.action() is .CloseAndDrain { .. }
+
+    let m2 = machine(frames.view_of())?
+    m2.on_client_written()
+    match m2.on_server_frame(event("res\n")) {
+        .Some(f) => match f {
+            .FrameMismatch { turn, seq, expected, actual, .. } => {
+                assert turn == 0i64
+                assert seq == 1u64
+                assert expected.raw == std.bytes.of_str("res\r\n")
+                assert actual.raw == std.bytes.of_str("res\n")
+            },
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+    assert m2.action() is .Done
+}
+
+test "replay expected overlong server frame matches overlong actual event" {
+    let frames: Vec<BundleFrame> = Vec.new()
+    frames.push(frame(0u64, .C2S, "req\n"))
+    frames.push(BundleFrame { seq: 1u64, dir: .S2C, offset_ns: 0u64, raw: Vec.new(), overlong: true })
+    let m = machine(frames.view_of())?
+    m.on_client_written()
+    assert m.on_server_frame(WireEvent { raw: Vec.new(), overlong: true }) is .None
+    assert m.action() is .CloseAndDrain { .. }
+}
+
+test "replay reports first divergence with request preview and json diff" {
+    let frames: Vec<BundleFrame> = Vec.new()
+    frames.push(frame(0u64, .C2S, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n"))
+    frames.push(frame(1u64, .S2C, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}\n"))
+    frames.push(frame(2u64, .S2C, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"x\":1}}\n"))
+    let m = machine(frames.view_of())?
+    m.on_client_written()
+    assert m.on_server_frame(event("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}\n")) is .None
+    match m.on_server_frame(event("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"x\":2}}\n")) {
+        .Some(f) => match f {
+            .FrameMismatch { turn, seq, expected, actual, request, json_diff } => {
+                assert turn == 0i64
+                assert seq == 2u64
+                assert expected.raw == std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"x\":1}}\n")
+                assert actual.raw == std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"x\":2}}\n")
+                assert request == "method=tools/list id=2"
+                assert json_diff.parsed
+                assert json_diff.entries.len() == 1u64
+                assert json_diff.entries[0].path == "/result/x"
+            },
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+    assert m.action() is .Done
+    assert m.on_server_frame(event("more\n")) is .None
+}
+
+test "replay timeout classifies prelude turn and shutdown waits" {
+    let frames = sample_transcript()
+    let pre = machine(frames.view_of())?
+    match pre.on_timeout(5000u64) {
+        .Timeout { turn, expected_seq, deadline_ms } => {
+            assert turn == -1i64
+            assert expected_seq == .Some(0u64)
+            assert deadline_ms == 5000u64
+        },
+        _ => assert false,
+    }
+    assert pre.action() is .Done
+
+    let mid = machine(frames.view_of())?
+    assert mid.on_server_frame(event("banner\n")) is .None
+    mid.on_client_written()
+    match mid.on_timeout(2500u64) {
+        .Timeout { turn, expected_seq, deadline_ms } => {
+            assert turn == 0i64
+            assert expected_seq == .Some(2u64)
+            assert deadline_ms == 2500u64
+        },
+        _ => assert false,
+    }
+
+    let tail: Vec<BundleFrame> = Vec.new()
+    tail.push(frame(0u64, .C2S, "ping\n"))
+    let fin = machine(tail.view_of())?
+    fin.on_client_written()
+    assert fin.action() is .CloseAndDrain { .. }
+    match fin.on_timeout(3000u64) {
+        .Timeout { turn, expected_seq, deadline_ms } => {
+            assert turn == 1i64
+            assert expected_seq is .None
+            assert deadline_ms == 3000u64
+        },
+        _ => assert false,
+    }
+}
+
+test "replay unexpected exit carries turn expected seq exit and stderr tail" {
+    let frames = sample_transcript()
+    let pre = machine(frames.view_of())?
+    match pre.on_exit(code_exit(2u64), "boom\n") {
+        .Some(f) => match f {
+            .UnexpectedExit { turn, expected_seq, exit, stderr_tail } => {
+                assert turn == -1i64
+                assert expected_seq == .Some(0u64)
+                assert exit.value == 2u64
+                assert stderr_tail == "boom\n"
+            },
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+
+    let mid = machine(frames.view_of())?
+    assert mid.on_server_frame(event("banner\n")) is .None
+    mid.on_client_written()
+    match mid.on_exit(ExitInfo { kind: .Signal, value: 9u64 }, "") {
+        .Some(f) => match f {
+            .UnexpectedExit { turn, expected_seq, exit, .. } => {
+                assert turn == 0i64
+                assert expected_seq == .Some(2u64)
+                assert exit.kind is .Signal
+            },
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+}
+
+test "replay write failure classifies unexpected exit for the pending turn" {
+    let frames: Vec<BundleFrame> = Vec.new()
+    frames.push(frame(0u64, .C2S, "req\n"))
+    frames.push(frame(1u64, .S2C, "res\n"))
+    let m = machine(frames.view_of())?
+    match m.on_write_failed(code_exit(1u64), "gone\n") {
+        .UnexpectedExit { turn, expected_seq, exit, stderr_tail } => {
+            assert turn == 0i64
+            assert expected_seq == .Some(1u64)
+            assert exit.value == 1u64
+            assert stderr_tail == "gone\n"
+        },
+        _ => assert false,
+    }
+}
+
+test "replay exit comparison only for recorded code or signal" {
+    let frames: Vec<BundleFrame> = Vec.new()
+    frames.push(frame(0u64, .C2S, "ping\n"))
+    let ok = ReplayMachine.new(frames.view_of(), code_exit(0u64), 5000u64)?
+    ok.on_client_written()
+    match ok.on_exit(code_exit(3u64), "") {
+        .Some(f) => match f {
+            .ExitStatusMismatch { expected, actual } => {
+                assert expected.value == 0u64
+                assert actual.value == 3u64
+            },
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+
+    let skip = ReplayMachine.new(frames.view_of(), ExitInfo { kind: .Unknown, value: 0u64 }, 5000u64)?
+    skip.on_client_written()
+    assert skip.on_exit(code_exit(3u64), "") is .None
+    assert skip.is_done()
+
+    let signal = ReplayMachine.new(frames.view_of(), ExitInfo { kind: .Signal, value: 9u64 }, 5000u64)?
+    signal.on_client_written()
+    assert signal.on_exit(ExitInfo { kind: .Signal, value: 9u64 }, "") is .None
+    assert signal.is_done()
+}
+
+test "replay unexpected frame during client phase and after shutdown" {
+    let frames: Vec<BundleFrame> = Vec.new()
+    frames.push(frame(0u64, .C2S, "note\n"))
+    frames.push(frame(1u64, .C2S, "req\n"))
+    frames.push(frame(2u64, .S2C, "res\n"))
+    let m = machine(frames.view_of())?
+    m.on_client_written()
+    assert m.action() is .WriteClient { .. }
+    match m.on_server_frame(event("early\n")) {
+        .Some(f) => match f {
+            .UnexpectedFrame { turn, seq, line } => {
+                assert turn == 1i64
+                assert seq == 1u64
+                assert line.raw == std.bytes.of_str("early\n")
+            },
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+
+    let tail = machine(sample_transcript().view_of())?
+    assert tail.on_server_frame(event("banner\n")) is .None
+    tail.on_client_written()
+    assert tail.on_server_frame(event("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\"}}\n")) is .None
+    assert tail.on_server_frame(event("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n")) is .None
+    tail.on_client_written()
+    tail.on_client_written()
+    assert tail.on_server_frame(event("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}\n")) is .None
+    tail.on_client_written()
+    assert tail.on_server_frame(event("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[]}}\n")) is .None
+    assert tail.action() is .CloseAndDrain { .. }
+    match tail.on_server_frame(event("extra\n")) {
+        .Some(f) => match f {
+            .UnexpectedFrame { turn, seq, line } => {
+                assert turn == 4i64
+                assert seq == 9u64
+                assert line.raw == std.bytes.of_str("extra\n")
+            },
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+}
+
+test "replay ignores recorded timestamps" {
+    let a: Vec<BundleFrame> = Vec.new()
+    a.push(BundleFrame { seq: 0u64, dir: .C2S, offset_ns: 10u64, raw: std.bytes.of_str("req\n"), overlong: false })
+    a.push(BundleFrame { seq: 1u64, dir: .S2C, offset_ns: 20u64, raw: std.bytes.of_str("res\n"), overlong: false })
+    let b: Vec<BundleFrame> = Vec.new()
+    b.push(BundleFrame { seq: 0u64, dir: .C2S, offset_ns: 999u64, raw: std.bytes.of_str("req\n"), overlong: false })
+    b.push(BundleFrame { seq: 1u64, dir: .S2C, offset_ns: 1000u64, raw: std.bytes.of_str("other\n"), overlong: false })
+    let ma = machine(a.view_of())?
+    ma.on_client_written()
+    let fa = ma.on_server_frame(event("other\n"))
+    let mb = machine(b.view_of())?
+    mb.on_client_written()
+    let fb = mb.on_server_frame(event("another\n"))
+    match fa {
+        .Some(fa_f) => std.test.assert_eq("fa class", fa_f.failure_class().to_str(), "frame-mismatch"),
+        .None => assert false,
+    }
+    match fb {
+        .Some(f) => match f {
+            .FrameMismatch { seq, .. } => std.test.assert_eq("fb seq", seq, 1u64),
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+}
+
+test "replay deadline arithmetic is ceiling to milliseconds" {
+    assert remaining_timeout_ms(1000u64, 5000u64, 1000u64) == 5000u64
+    assert remaining_timeout_ms(1000u64, 5000u64, 1000u64 + 4_999_000_000u64) == 1u64
+    assert remaining_timeout_ms(1000u64, 5000u64, 1000u64 + 5_000_000_000u64) == 0u64
+    assert remaining_timeout_ms(1000u64, 5000u64, 1000u64 + 5_000_000_001u64) == 0u64
+    assert remaining_timeout_ms(0u64, 0u64, 0u64) == 0u64
+}
+
+test "replay failure message class and details" {
+    let frames = sample_transcript()
+    let m = machine(frames.view_of())?
+    let f = m.on_timeout(5000u64)
+    assert f.failure_class() is .Timeout
+    assert f.failure_class().to_str() == "timeout"
+    let msg = replay_failure_message(f)
+    assert msg.contains("timeout")
+    let details = replay_failure_details(f)
+    std.test.assert_eq("timeout details", details.contains("turn: -1"), true)
+    std.test.assert_eq("timeout details seq", details.contains("expected_seq: 0"), true)
+    std.test.assert_eq("timeout details deadline", details.contains("deadline_ms: 5000"), true)
+
+    let m2 = machine(frames.view_of())?
+    assert m2.on_server_frame(event("banner\n")) is .None
+    m2.on_client_written()
+    match m2.on_server_frame(event("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\"}}\n")) {
+        .Some(fm) => {
+            assert fm.failure_class() is .FrameMismatch
+            let d = replay_failure_details(fm)
+            std.test.assert_eq("mismatch request", d.contains("request: method=initialize id=1"), true)
+            std.test.assert_eq("mismatch expected", d.contains("expected: "), true)
+            std.test.assert_eq("mismatch actual", d.contains("actual: "), true)
+            std.test.assert_eq("mismatch diff header", d.contains("JSON diff:"), true)
+            std.test.assert_eq("mismatch diff path", d.contains("/result/protocolVersion"), true)
+        },
+        .None => assert false,
+    }
+}

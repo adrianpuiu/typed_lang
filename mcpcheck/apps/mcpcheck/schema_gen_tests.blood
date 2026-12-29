@@ -1,0 +1,191 @@
+namespace mcpcheck
+
+priv fn schema_tools(tools_json: str) -> Vec<ToolSchema> fails { SchemaError } {
+    parse_tool_schemas(tools_json)?
+}
+
+priv fn tools_list_line(tools_array: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":$tools_array}}"
+}
+
+priv fn prop_str(v: std.json.Value, key: str) -> Option<str> {
+    let field = v.get_view(key)
+    match field {
+        .Some(f) => match f {
+            .Str { value } => .Some(value.clone()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+test "schema gen same seed yields identical plans and zero tools draws nothing" {
+    let tools = schema_tools(tools_list_line("[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"}}]"))?
+    let t1 = std.tape.fresh(7u64)
+    let p1 = draw_trial(mut t1, tools.view_of(), 4u64)
+    let t2 = std.tape.fresh(7u64)
+    let p2 = draw_trial(mut t2, tools.view_of(), 4u64)
+    assert p1.calls.len() == p2.calls.len()
+    for i in 0..p1.calls.len() {
+        assert p1.calls[i].tool_index == p2.calls[i].tool_index
+        assert p1.calls[i].tool_name == p2.calls[i].tool_name
+        assert p1.calls[i].mode == p2.calls[i].mode
+        assert p1.calls[i].arguments_json == p2.calls[i].arguments_json
+    }
+    let empty_tape = std.tape.fresh(3u64)
+    let empty_plan = draw_trial(mut empty_tape, [], 4u64)
+    assert empty_plan.calls.len() == 0u64
+    assert empty_tape.used_draws().len() == 0u64
+    assert !empty_plan.influenced_by_unsupported
+}
+
+test "schema gen bounds sequence length tool index and mode" {
+    let tools = schema_tools(tools_list_line("[{\"name\":\"a\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"b\",\"inputSchema\":{\"type\":\"object\"}}]"))?
+    for seed in 0..40u64 {
+        let tape = std.tape.fresh(seed)
+        let plan = draw_trial(mut tape, tools.view_of(), 4u64)
+        assert plan.calls.len() >= 1u64 && plan.calls.len() <= 4u64
+        for call in plan.calls.view_of() {
+            assert call.tool_index < 2u64
+            assert call.mode is .Valid || call.mode is .Boundary || call.mode is .Invalid
+            assert call.arguments_json.len() <= MAX_JSON_BYTES
+        }
+    }
+}
+
+test "schema gen valid and boundary satisfy constraints and invalid is invalid" {
+    let schema_text = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":4},\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":5},\"kind\":{\"type\":\"string\",\"enum\":[\"a\",\"b\"]},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":3},\"minItems\":1,\"maxItems\":2}},\"required\":[\"name\",\"count\",\"kind\"]}"
+    let schema: std.json.Value = std.json.Value.parse(schema_text)?
+    for seed in 0..20u64 {
+        let tape = std.tape.fresh(seed)
+        let valid_text = generate_arguments(mut tape, schema, .Valid)
+        let valid: std.json.Value = std.json.Value.parse(valid_text)?
+        assert valid is .Object { .. }
+        let name = prop_str(valid, "name") ?? ""
+        assert name.len >= 1u64 && name.len <= 4u64
+        let count_opt: Option<i64> = match valid.get_view("count") { .Some(cv) => cv.as_i64(), .None => Option<i64>.None }
+        match count_opt {
+            .Some(n) => assert n >= 1i64 && n <= 5i64,
+            .None => assert false,
+        }
+        let kind = prop_str(valid, "kind") ?? ""
+        assert kind == "a" || kind == "b"
+        let items = valid.get("items")?
+        assert items is .List { .. }
+        let items_len = items.len()
+        assert items_len >= 1u64 && items_len <= 2u64
+
+        let tape_b = std.tape.fresh(seed + 100u64)
+        let boundary_text = generate_arguments(mut tape_b, schema, .Boundary)
+        let boundary: std.json.Value = std.json.Value.parse(boundary_text)?
+        assert boundary is .Object { .. }
+        assert boundary.get_view("name") is .Some(.Str { .. })
+        assert boundary.get_view("count") is .Some(.Number { .. })
+        assert boundary.get_view("kind") is .Some(.Str { .. })
+        assert boundary.get_view("items") is .None
+
+        let tape_i = std.tape.fresh(seed + 200u64)
+        let invalid_text = generate_arguments(mut tape_i, schema, .Invalid)
+        let invalid: std.json.Value = std.json.Value.parse(invalid_text)?
+        let shape_invalid: bool = if invalid is .Object { .. } {
+            let missing_required: bool = invalid.get_view("name") is .None || invalid.get_view("count") is .None || invalid.get_view("kind") is .None
+            let extra: bool = invalid.get_view("__mcpcheck_unexpected") is .Some(_)
+            missing_required || extra
+        } else {
+            true
+        }
+        assert shape_invalid
+    }
+}
+
+test "schema gen caps depth containers strings and json bytes" {
+    let deep = std.bytes.Bytes.new()
+    for _ in 0..12u64 {
+        deep.push_str("{\"type\":\"object\",\"properties\":{\"a\":")
+    }
+    deep.push_str("{\"type\":\"string\",\"maxLength\":9999}")
+    for _ in 0..12u64 {
+        deep.push_str("}}")
+    }
+    let deep_text: str = deep.into_str_lossy()
+    let schema: std.json.Value = std.json.Value.parse(deep_text)?
+    let tape = std.tape.fresh(11u64)
+    let text = generate_arguments(mut tape, schema, .Valid)
+    assert text.len() <= MAX_JSON_BYTES
+    let parsed: std.json.Value = std.json.Value.parse(text)?
+    let cur: std.json.Value = parsed.clone()
+    let depth: u64 = 0u64
+    loop {
+        if !(cur is .Object { .. }) {
+            break
+        }
+        let next: std.json.Value = try {
+            cur.get("a")?
+        } catch {
+            NotFound { .. } => break,
+        }
+        depth += 1u64
+        cur = next
+        if depth > 20u64 {
+            break
+        }
+    }
+    assert depth <= MAX_SCHEMA_DEPTH
+
+    let huge_array = "{\"type\":\"array\",\"items\":{\"type\":\"string\",\"maxLength\":9999},\"minItems\":20,\"maxItems\":100}"
+    let arr_schema: std.json.Value = std.json.Value.parse(huge_array)?
+    let arr_tape = std.tape.fresh(12u64)
+    let arr_text = generate_arguments(mut arr_tape, arr_schema, .Boundary)
+    let arr: std.json.Value = std.json.Value.parse(arr_text)?
+    assert arr is .List { .. }
+    assert arr.len() <= MAX_CONTAINER_LEN
+    for i in 0..arr.len() {
+        let item = arr.at(i)?
+        match item {
+            .Str { value } => assert value.len <= MAX_STRING_LEN,
+            _ => assert false,
+        }
+    }
+    assert arr_text.len() <= MAX_JSON_BYTES
+}
+
+test "schema gen records unsupported keywords per tool" {
+    let tools = schema_tools(tools_list_line("[{\"name\":\"weird\",\"inputSchema\":{\"type\":\"object\",\"patternProperties\":{},\"properties\":{\"x\":{\"type\":\"string\",\"pattern\":\"^a$\"}}}}]"))?
+    assert tools.len() == 1u64
+    assert tools[0].unsupported.contains("patternProperties")
+    assert tools[0].unsupported.contains("pattern")
+    let tape = std.tape.fresh(1u64)
+    let plan = draw_trial(mut tape, tools.view_of(), 1u64)
+    assert plan.calls.len() >= 1u64
+    assert plan.influenced_by_unsupported
+    assert plan.calls[0].influenced_by_unsupported
+}
+
+test "schema gen parses tool list shape and rejects malformed tools" {
+    let bad_tool = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"\"}]}}"
+    let failed: bool = try {
+        let _ = parse_tool_schemas(bad_tool)?
+        false
+    } catch {
+        SchemaError { .. } => true,
+    }
+    assert failed
+    let not_json = "not json"
+    let failed2: bool = try {
+        let _ = parse_tool_schemas(not_json)?
+        false
+    } catch {
+        SchemaError { .. } => true,
+    }
+    assert failed2
+}
+
+test "schema gen uses a numeric default when unbounded" {
+    let schema: std.json.Value = std.json.Value.parse("{\"type\":\"number\",\"default\":10}")?
+    let t1 = std.tape.fresh(1u64)
+    assert generate_arguments(mut t1, schema, .Valid) == "10"
+    let t2 = std.tape.fresh(2u64)
+    assert generate_arguments(mut t2, schema, .Boundary) == "10"
+    let t3 = std.tape.fresh(3u64)
+    assert generate_arguments(mut t3, schema, .Invalid) == "\"not-a-number\""
+}

@@ -1,0 +1,298 @@
+namespace mock_server
+
+/// Serves a conformant MCP session over stdio using `mcp.Session` + `mcp.stdio.Runner`,
+/// or one of the raw scripted bug modes used by mcpcheck's integration tests. The mode is
+/// the first argument (`ok` when absent). Diagnostics go to stderr only.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+    let args: Vec<str> = std.os.args()
+    let mode: str = if args.len() > 0u64 {
+        args[0].clone()
+    } else {
+        "ok"
+    }
+    match mode {
+        "ok" => serve_session(false, false, false, false, false),
+        "schema-drift" => serve_session(true, false, false, false, false),
+        "extra-frame" => serve_session(false, true, false, false, false),
+        "noisy-stderr" => serve_session(false, false, true, false, false),
+        "crash-on-schema-edge" => serve_session(false, false, false, true, false),
+        "oversize-reject" => serve_session(false, false, false, false, false),
+        "slow" => slow_mode(),
+        "notify-before" => serve_session(false, false, false, false, true),
+        "hang" => hang_mode(),
+        "crash-mid" => crash_after(1u64, 1u8),
+        "exit-early" => 1u8,
+        "malformed-line" => malformed_mode(),
+        "exit-1" => {
+            let rc: u8 = serve_session(false, false, false, false, false)
+            if rc == 0u8 { 1u8 } else { rc }
+        },
+        "wrong-error" => wrong_error_mode(),
+        "missing-init-gate" => missing_init_gate_mode(),
+        "modern-bad-envelope" => modern_bad_envelope_mode(),
+        _ => {
+            let msg: str = "mock_server: unknown mode: $mode\n"
+            let bytes: [u8] = msg
+            let _ = try {
+                std.sys.Stdio.write_err_bytes(bytes)?
+                ()
+            } catch {
+                std.sys.IoError { .. } => (),
+            }
+            2u8
+        },
+    }
+}
+
+/// Serves the conformant session: two tools (`echo`, `echo_strict`), `initialize`, and
+/// `tools/call` replies. `drift` changes the tool description and call result text so a
+/// recorded baseline diverges; `extra` writes an unsolicited notification after each reply;
+/// `noisy` writes one stderr line before serving.
+priv fn serve_session(drift: bool, extra: bool, noisy: bool, crash_edge: bool, notify_before: bool) -> u8 needs { std.sys.Stdio } {
+    if noisy {
+        let msg: str = "mock_server stderr noise\n"
+        let bytes: [u8] = msg
+        let _ = try {
+            std.sys.Stdio.write_err_bytes(bytes)?
+            ()
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+    let echo_desc: str = if drift { "Echo (drift)." } else { "Echo." }
+    let echo: mcp.Tool = mcp.Tool.new("echo", echo_desc, mcp.Schema.empty_object())
+    let strict_schema: mcp.Schema = match try {
+        Option<mcp.Schema>.Some(mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}")?)
+    } catch {
+        mcp.Error { .. } => Option<mcp.Schema>.None,
+    } {
+        .Some(s) => s,
+        .None => return 2u8,
+    }
+    let strict: mcp.Tool = mcp.Tool.new("echo_strict", "Echo with a strict schema.", strict_schema)
+    let catalog: mcp.Catalog = match try {
+        Option<mcp.Catalog>.Some(mcp.Catalog.new(tools: [move echo, move strict])?)
+    } catch {
+        mcp.Error { .. } => Option<mcp.Catalog>.None,
+    } {
+        .Some(c) => c,
+        .None => return 2u8,
+    }
+    let config: mcp.Session.Config = mcp.Session.Config.new("mock_server", "0.1.0")
+    let mut_session: mcp.Session = match try {
+        Option<mcp.Session>.Some(mcp.Session.new(move config, move catalog)?)
+    } catch {
+        mcp.Error { .. } => Option<mcp.Session>.None,
+    } {
+        .Some(s) => s,
+        .None => return 2u8,
+    }
+    let runner: mcp.stdio.Runner = mcp.stdio.Runner.new()
+    let rc: u8 = try {
+        while runner.next(mut mut_session)? is .Some(event) {
+            match move event {
+                .CallTool(call) => {
+                    if crash_edge && call.name == "echo_strict" {
+                        let args_opt: Option<std.json.Value> = try {
+                            Option<std.json.Value>.Some(std.json.Value.parse(call.arguments_raw)?)
+                        } catch {
+                            std.json.Bad { .. } => Option<std.json.Value>.None,
+                        }
+                        match args_opt {
+                            .Some(args) => match args.get_view("text") {
+                                .Some(tv) => match tv {
+                                    .Str { value } => {
+                                        if value.len <= 1u64 {
+                                            return 1u8
+                                        }
+                                    },
+                                    _ => (),
+                                },
+                                .None => (),
+                            },
+                            .None => (),
+                        }
+                    }
+                    if notify_before {
+                        let notice: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}\n"
+                        let notice_bytes: [u8] = notice
+                        std.sys.Stdio.write_out_no_sigpipe(notice_bytes)?
+                    }
+                    let text: str = if drift { "drift" } else { "pong" }
+                    let _ = mut_session.reply_tool(call.id, mcp.Tool.Result.text(text))
+                    runner.flush(mut mut_session)?
+                    if extra {
+                        let line: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/extra\"}\n"
+                        let bytes: [u8] = line
+                        std.sys.Stdio.write_out_no_sigpipe(bytes)?
+                    }
+                },
+                _ => (),
+            }
+        }
+        runner.flush(mut mut_session)?
+        0u8
+    } catch {
+        mcp.stdio.Error { .. } => 1u8,
+        std.sys.IoError { .. } => 1u8,
+    }
+    rc
+}
+
+/// Reads one line, then sleeps for an hour: a server that never answers and never exits.
+priv fn hang_mode() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let reader: std.io.StdinLineReader = std.io.StdinLineReader.new(std.io.Options.bounded(mcp.DEFAULT_MAX_MESSAGE_BYTES))
+    let _ = try {
+        reader.next_line()?
+        ()
+    } catch {
+        _ => (),
+    }
+    std.sys.Clock.sleep(std.time.seconds(3600))
+    0u8
+}
+
+/// Reads `lines` lines, then exits with `code` (stdin stays unread afterwards).
+priv fn crash_after(lines: u64, code: u8) -> u8 needs { std.sys.Stdio } {
+    let reader: std.io.StdinLineReader = std.io.StdinLineReader.new(std.io.Options.bounded(mcp.DEFAULT_MAX_MESSAGE_BYTES))
+    let count: u64 = 0u64
+    loop {
+        let line: Option<str> = try {
+            reader.next_line()?
+        } catch {
+            _ => Option<str>.None,
+        }
+        match line {
+            .Some(_) => {
+                count += 1u64
+                if count >= lines {
+                    return code
+                }
+            },
+            .None => return 0u8,
+        }
+    }
+}
+
+/// Reads one line, answers with invalid UTF-8 inside a JSON string, then exits cleanly.
+priv fn malformed_mode() -> u8 needs { std.sys.Stdio } {
+    let reader: std.io.StdinLineReader = std.io.StdinLineReader.new(std.io.Options.bounded(mcp.DEFAULT_MAX_MESSAGE_BYTES))
+    let _ = try {
+        reader.next_line()?
+        ()
+    } catch {
+        _ => (),
+    }
+    let bad: [u8] = [0x7Bu8, 0x22u8, 0xFFu8, 0x22u8, 0x0Au8]
+    let _ = try {
+        std.sys.Stdio.write_out_no_sigpipe(bad)?
+        ()
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+    0u8
+}
+
+/// Targeted C05 bug: serves a minimal initialize reply, then answers the invalid-params
+/// probe with -32601 instead of -32602.
+priv fn wrong_error_mode() -> u8 needs { std.sys.Stdio } {
+    let reader: std.io.StdinLineReader = std.io.StdinLineReader.new(std.io.Options.bounded(mcp.DEFAULT_MAX_MESSAGE_BYTES))
+    let count: u64 = 0u64
+    loop {
+        let line: Option<str> = try {
+            reader.next_line()?
+        } catch {
+            _ => Option<str>.None,
+        }
+        match line {
+            .Some(_) => {
+                count += 1u64
+                if count == 1u64 {
+                    let reply: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n"
+                    let bytes: [u8] = reply
+                    let _ = try {
+                        std.sys.Stdio.write_out_no_sigpipe(bytes)?
+                        ()
+                    } catch {
+                        std.sys.IoError { .. } => return 1u8,
+                    }
+                } else if count == 3u64 {
+                    let reply: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"wrong error\"}}\n"
+                    let bytes: [u8] = reply
+                    let _ = try {
+                        std.sys.Stdio.write_out_no_sigpipe(bytes)?
+                        ()
+                    } catch {
+                        std.sys.IoError { .. } => return 1u8,
+                    }
+                }
+            },
+            .None => return 0u8,
+        }
+    }
+}
+
+/// Targeted C10 bug: answers `tools/list` with a success result before `initialize`.
+priv fn missing_init_gate_mode() -> u8 needs { std.sys.Stdio } {
+    let reader: std.io.StdinLineReader = std.io.StdinLineReader.new(std.io.Options.bounded(mcp.DEFAULT_MAX_MESSAGE_BYTES))
+    let first: Option<str> = try {
+        reader.next_line()?
+    } catch {
+        _ => Option<str>.None,
+    }
+    if first is .Some(_) {
+        let reply: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}\n"
+        let bytes: [u8] = reply
+        let _ = try {
+            std.sys.Stdio.write_out_no_sigpipe(bytes)?
+            ()
+        } catch {
+            std.sys.IoError { .. } => return 1u8,
+        }
+    }
+    0u8
+}
+
+/// Targeted C13 bug: answers the first (modern discover) request without the modern result
+/// envelope.
+priv fn modern_bad_envelope_mode() -> u8 needs { std.sys.Stdio } {
+    let reader: std.io.StdinLineReader = std.io.StdinLineReader.new(std.io.Options.bounded(mcp.DEFAULT_MAX_MESSAGE_BYTES))
+    let first: Option<str> = try {
+        reader.next_line()?
+    } catch {
+        _ => Option<str>.None,
+    }
+    if first is .Some(_) {
+        let reply: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n"
+        let bytes: [u8] = reply
+        let _ = try {
+            std.sys.Stdio.write_out_no_sigpipe(bytes)?
+            ()
+        } catch {
+            std.sys.IoError { .. } => return 1u8,
+        }
+    }
+    0u8
+}
+
+/// Slow responder: waits 300 ms after the first line before answering, so a short replay
+/// deadline exercises the timeout path while a generous one sees a response.
+priv fn slow_mode() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let reader: std.io.StdinLineReader = std.io.StdinLineReader.new(std.io.Options.bounded(mcp.DEFAULT_MAX_MESSAGE_BYTES))
+    let _ = try {
+        reader.next_line()?
+        ()
+    } catch {
+        _ => (),
+    }
+    std.sys.Clock.sleep(std.time.millis(300i64))
+    let reply: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n"
+    let bytes: [u8] = reply
+    let _ = try {
+        std.sys.Stdio.write_out_no_sigpipe(bytes)?
+        ()
+    } catch {
+        std.sys.IoError { .. } => return 1u8,
+    }
+    0u8
+}

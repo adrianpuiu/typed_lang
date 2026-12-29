@@ -1,0 +1,282 @@
+namespace mcpcheck
+
+pub const DEFAULT_DIFF_MAX_ENTRIES: u64 = 32u64
+pub const DEFAULT_DIFF_MAX_DEPTH: u64 = 8u64
+pub const DEFAULT_DIFF_MAX_TEXT: u64 = 200u64
+
+@derive(Copy, Eq, Show)
+pub enum DiffKind {
+    Changed
+    Missing
+    Added
+    DepthLimited
+}
+
+pub fn DiffKind.to_str(k: DiffKind) -> str {
+    match k {
+        .Changed => "changed",
+        .Missing => "missing",
+        .Added => "added",
+        .DepthLimited => "depth-limit",
+    }
+}
+
+pub struct DiffEntry {
+    pub path: str
+    pub kind: DiffKind
+    pub expected: str
+    pub actual: str
+}
+
+pub struct JsonDiff {
+    pub parsed: bool
+    pub entries: Vec<DiffEntry>
+    pub truncated: bool
+}
+
+/// Owned copy of `text` cut at a UTF-8 character boundary at or before `max_bytes`,
+/// with `...` appended when anything was cut.
+pub fn truncate_utf8(text: str, max_bytes: u64) -> str {
+    if text.len <= max_bytes {
+        return text.clone()
+    }
+    let raw: [u8] = text
+    let n: u64 = std.bytes.utf8_safe_prefix_len(raw, max_bytes)
+    let out: str = text[0..n].clone()
+    out.push("...")
+    out
+}
+
+priv fn hex_digit(v: u8) -> u8 requires v < 16u8 {
+    if v < 10u8 { 48u8 + v } else { 97u8 + (v - 10u8) }
+}
+
+/// Printable, bounded, byte-exact display of a raw wire line. Control bytes, backslash,
+/// and bytes that are not printable ASCII become `\n`, `\t`, `\\`, and `\xNN` escapes, so
+/// invalid UTF-8 can never reach a report unescaped. The result is at most `max_bytes + 3`.
+pub fn wire_preview(raw: [u8], max_bytes: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let used: u64 = 0u64
+    let truncated: bool = false
+    for i in 0..raw.len {
+        let b: u8 = raw[i]
+        let width: u64 = if b == '\n' || b == '\r' || b == '\t' || b == '\\' {
+            2u64
+        } else if b >= 32u8 && b < 127u8 {
+            1u64
+        } else {
+            4u64
+        }
+        if used + width > max_bytes {
+            truncated = true
+            break
+        }
+        if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b >= 32u8 && b < 127u8 {
+            out.push_byte(b)
+        } else {
+            out.push_str("\\x")
+            out.push_byte(hex_digit(b >> 4u8))
+            out.push_byte(hex_digit(b & 0x0Fu8))
+        }
+        used += width
+    }
+    if truncated {
+        out.push_str("...")
+    }
+    out.into_str_lossy()
+}
+
+priv struct DiffState {
+    entries: Vec<DiffEntry>
+    truncated: bool
+    max_entries: u64
+    max_depth: u64
+    max_text: u64
+}
+
+priv fn push_entry(mut state: DiffState, path: str, kind: DiffKind, expected: str, actual: str) {
+    if state.entries.len() >= state.max_entries {
+        state.truncated = true
+        return
+    }
+    state.entries.push(DiffEntry { path: path.clone(), kind, expected: expected.clone(), actual: actual.clone() })
+}
+
+priv fn value_text(v: std.json.Value, max_text: u64) -> str {
+    let text: str = v.encode()
+    truncate_utf8(text, max_text)
+}
+
+priv fn pointer_child(path: str, key: str) -> str {
+    let once: str = key.replace("~", "~0")
+    let twice: str = once.replace("/", "~1")
+    if path.len == 0u64 {
+        "/$twice"
+    } else {
+        "${path}/${twice}"
+    }
+}
+
+priv fn pointer_index(path: str, i: u64) -> str {
+    "${path}/${i}"
+}
+
+priv fn object_key(v: std.json.Value, i: u64) -> str {
+    match v {
+        .Object { keys, .. } => keys.get(i).clone(),
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => "",
+    }
+}
+
+priv fn object_value(v: std.json.Value, i: u64) -> std.json.Value {
+    match v {
+        .Object { values, .. } => values.get(i).clone(),
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => .Null,
+    }
+}
+
+priv fn array_value(v: std.json.Value, i: u64) -> std.json.Value {
+    match v {
+        .List { items } => items.get(i).clone(),
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => .Null,
+    }
+}
+
+priv fn scalar_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    a.encode() == b.encode()
+}
+
+priv fn diff_values(mut state: DiffState, path: str, a: std.json.Value, b: std.json.Value, depth: u64) {
+    if state.entries.len() >= state.max_entries {
+        state.truncated = true
+        return
+    }
+    let both_object: bool = a is .Object { .. } && b is .Object { .. }
+    let both_array: bool = a is .List { .. } && b is .List { .. }
+    if both_object || both_array {
+        if depth >= state.max_depth {
+            state.truncated = true
+            push_entry(mut state, path, .DepthLimited, value_text(a, state.max_text), value_text(b, state.max_text))
+            return
+        }
+        if both_object {
+            diff_objects(mut state, path, a, b, depth)
+        } else {
+            diff_arrays(mut state, path, a, b, depth)
+        }
+        return
+    }
+    if scalar_equal(a, b) {
+        return
+    }
+    push_entry(mut state, path, .Changed, value_text(a, state.max_text), value_text(b, state.max_text))
+}
+
+priv fn diff_objects(mut state: DiffState, path: str, a: std.json.Value, b: std.json.Value, depth: u64) {
+    for i in 0..a.len() {
+        let key: str = object_key(a, i)
+        let child: str = pointer_child(path, key)
+        let expected_value: std.json.Value = object_value(a, i)
+        match b.get_view(key) {
+            .Some(bv) => diff_values(mut state, child, expected_value, bv, depth + 1u64),
+            .None => {
+                let exp: str = value_text(expected_value, state.max_text)
+                push_entry(mut state, child, .Missing, exp, "<missing>")
+            },
+        }
+    }
+    for j in 0..b.len() {
+        let key: str = object_key(b, j)
+        if a.get_view(key) is .None {
+            let child: str = pointer_child(path, key)
+            let actual_value: std.json.Value = object_value(b, j)
+            let act: str = value_text(actual_value, state.max_text)
+            push_entry(mut state, child, .Added, "<missing>", act)
+        }
+    }
+}
+
+priv fn diff_arrays(mut state: DiffState, path: str, a: std.json.Value, b: std.json.Value, depth: u64) {
+    let n: u64 = a.len()
+    let m: u64 = b.len()
+    let common: u64 = std.num.min<u64>(n, m)
+    for i in 0..common {
+        let child: str = pointer_index(path, i)
+        let av: std.json.Value = array_value(a, i)
+        let bv: std.json.Value = array_value(b, i)
+        diff_values(mut state, child, av, bv, depth + 1u64)
+    }
+    for i in common..n {
+        let child: str = pointer_index(path, i)
+        let exp: str = value_text(array_value(a, i), state.max_text)
+        push_entry(mut state, child, .Missing, exp, "<missing>")
+    }
+    for i in common..m {
+        let child: str = pointer_index(path, i)
+        let act: str = value_text(array_value(b, i), state.max_text)
+        push_entry(mut state, child, .Added, "<missing>", act)
+    }
+}
+
+pub fn diff_json_lines(expected_raw: [u8], actual_raw: [u8]) -> JsonDiff {
+    diff_json_lines_bounded(expected_raw, actual_raw, DEFAULT_DIFF_MAX_ENTRIES, DEFAULT_DIFF_MAX_DEPTH, DEFAULT_DIFF_MAX_TEXT)
+}
+
+pub fn diff_json_lines_bounded(expected_raw: [u8], actual_raw: [u8], max_entries: u64, max_depth: u64, max_text: u64) -> JsonDiff {
+    let eb: [u8] = json_body(expected_raw)
+    let ab: [u8] = json_body(actual_raw)
+    if !std.bytes.is_valid_utf8(eb) || !std.bytes.is_valid_utf8(ab) {
+        return JsonDiff { parsed: false, entries: Vec.new(), truncated: false }
+    }
+    let ev: std.json.Value = try {
+        std.json.Value.parse_bytes(eb)?
+    } catch {
+        std.json.Bad { .. } => return JsonDiff { parsed: false, entries: Vec.new(), truncated: false },
+    }
+    let av: std.json.Value = try {
+        std.json.Value.parse_bytes(ab)?
+    } catch {
+        std.json.Bad { .. } => return JsonDiff { parsed: false, entries: Vec.new(), truncated: false },
+    }
+    let state: DiffState = DiffState { entries: Vec.new(), truncated: false, max_entries, max_depth, max_text }
+    diff_values(mut state, "", ev, av, 0u64)
+    JsonDiff { parsed: true, entries: state.entries, truncated: state.truncated }
+}
+
+/// Human-readable first-divergence JSON field diff. When both lines parse, lists one line per
+/// differing JSON Pointer path; when they do not, shows bounded escaped raw previews instead.
+pub fn format_json_diff(d: JsonDiff, expected_raw: [u8], actual_raw: [u8]) -> str {
+    let out: str = ""
+    if !d.parsed {
+        out.push("JSON diff unavailable (not valid UTF-8 JSON); expected raw: ")
+        out.push(wire_preview(expected_raw, DEFAULT_DIFF_MAX_TEXT))
+        out.push("; actual raw: ")
+        out.push(wire_preview(actual_raw, DEFAULT_DIFF_MAX_TEXT))
+        out.push("\n")
+        return truncate_utf8(out, 2048u64)
+    }
+    if d.entries.len() == 0u64 {
+        out.push("JSON values are semantically equal; raw bytes differ\n")
+    } else {
+        out.push("JSON diff:\n")
+        for e in d.entries.view_of() {
+            let label: str = if e.path.len == 0u64 { "(root)" } else { e.path.clone() }
+            let kind_text: str = e.kind.to_str()
+            let expected_text: str = e.expected.clone()
+            let actual_text: str = e.actual.clone()
+            out.push("  $label ($kind_text): expected $expected_text, actual $actual_text\n")
+        }
+    }
+    if d.truncated {
+        out.push("  ... diff truncated\n")
+    }
+    truncate_utf8(out, 2048u64)
+}

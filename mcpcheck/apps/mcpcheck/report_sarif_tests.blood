@@ -1,0 +1,109 @@
+namespace mcpcheck
+
+priv fn sample_sarif_results() -> Vec<Result> {
+    let rs: Vec<Result> = Vec.new()
+    rs.push(Result.pass("replay", "replay", "2025-11-25", 1u64))
+    rs.push(Result.fail("replay", "replay", "2025-11-25", 2u64, .FrameMismatch, "frame mismatch at seq 4", "turn: 2\nseq: 4\n"))
+    rs.push(Result.fail("conform", "tools/list-shape", "2025-11-25", 3u64, .CheckFailed, "tools is not an array", "tools is not an array"))
+    rs.push(Result.fail("fuzz", "fuzz", "2025-11-25", 4u64, .Crash, "fuzz crash", "token bt1_x"))
+    rs
+}
+
+test "sarif report is valid 2.1.0 with unique rules referenced by results" {
+    let rs = sample_sarif_results()
+    let text = sarif_report(rs.view_of(), "0.1.0")
+    let doc: std.json.Value = std.json.Value.parse(text)?
+    assert doc.get_view("version") is .Some(.Str { value: "2.1.0" })
+    let runs = doc.get("runs")?
+    assert runs is .List { .. }
+    assert runs.len() == 1u64
+    let run = runs.at(0u64)?
+    let tool = run.get("tool")?
+    let driver = tool.get("driver")?
+    assert driver.get_view("name") is .Some(.Str { value: "mcpcheck" })
+    assert driver.get_view("version") is .Some(.Str { value: "0.1.0" })
+    let rules = driver.get("rules")?
+    assert rules is .List { .. }
+    assert rules.len() == 10u64
+    let rule_ids: Vec<str> = Vec.new()
+    for i in 0..rules.len() {
+        let rule = rules.at(i)?
+        let id = match rule.get_view("id") {
+            .Some(v) => match v {
+                .Str { value } => value.clone(),
+                _ => "",
+            },
+            .None => "",
+        }
+        assert id.len > 0u64
+        for seen in rule_ids.view_of() {
+            assert seen != id
+        }
+        rule_ids.push(id)
+    }
+    let results = run.get("results")?
+    assert results is .List { .. }
+    assert results.len() == 3u64
+    for i in 0..results.len() {
+        let res = results.at(i)?
+        let rule_id = match res.get_view("ruleId") {
+            .Some(v) => match v {
+                .Str { value } => value.clone(),
+                _ => "",
+            },
+            .None => "",
+        }
+        let found: bool = false
+        for rid in rule_ids.view_of() {
+            if rid == rule_id {
+                found = true
+            }
+        }
+        assert found
+        let level = match res.get_view("level") {
+            .Some(v) => match v {
+                .Str { value } => value.clone(),
+                _ => "",
+            },
+            .None => "",
+        }
+        assert level == "error" || level == "warning"
+        let msg = res.get("message")?
+        assert msg.get_view("text") is .Some(.Str { .. })
+        let props = res.get("properties")?
+        assert props.get_view("protocolVersion") is .Some(.Str { .. })
+    }
+}
+
+test "sarif maps failure classes to stable rule ids" {
+    let rs: Vec<Result> = Vec.new()
+    rs.push(Result.fail("replay", "replay", "2025-11-25", 1u64, .Timeout, "timeout", "deadline"))
+    rs.push(Result.fail("fuzz", "fuzz", "2025-11-25", 1u64, .Timeout, "fuzz timeout", "deadline"))
+    rs.push(Result.fail("fuzz", "fuzz", "2025-11-25", 1u64, .SchemaRejection, "schema rejected", "invalid"))
+    rs.push(Result.fail("fuzz", "fuzz", "2025-11-25", 1u64, .MalformedResponse, "malformed", "bad json"))
+    let text = sarif_report(rs.view_of(), "0.1.0")
+    assert text.contains("replay/timeout")
+    assert text.contains("fuzz/timeout")
+    assert text.contains("fuzz/schema-rejection")
+    assert text.contains("fuzz/protocol-violation")
+    assert !text.contains("\"ruleId\":\"replay/frame-mismatch\"")
+}
+
+test "sarif output is deterministic and includes no passing results" {
+    let rs = sample_sarif_results()
+    let a = sarif_report(rs.view_of(), "0.1.0")
+    let b = sarif_report(rs.view_of(), "0.1.0")
+    assert a == b
+    assert !a.contains("replay.ok")
+    assert a.contains("frame mismatch at seq 4")
+}
+
+@tag("native")
+test "sarif golden snapshot matches fixed results" {
+    provide { std.sys.SystemFs } {
+        let rs = sample_sarif_results()
+        let got = sarif_report(rs.view_of(), "0.1.0")
+        let want: str = std.sys.Fs.read_regular_bounded("tests/fixtures/sarif-golden.json", 1_048_576u64)?.into_str_lossy()
+        assert got == want
+    }
+}

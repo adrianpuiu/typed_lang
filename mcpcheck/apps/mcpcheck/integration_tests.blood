@@ -1,0 +1,545 @@
+namespace mcpcheck
+
+/// Path of the built mock_server fixture, from CI's MOCK_SERVER variable.
+priv fn mock_server_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("MOCK_SERVER") {
+        .Some(p) => p.clone(),
+        .None => "",
+    }
+}
+
+/// Path of the built mcpcheck binary, from CI's MCPCHECK_BIN variable.
+priv fn mcpcheck_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("MCPCHECK_BIN") {
+        .Some(p) => p.clone(),
+        .None => "",
+    }
+}
+
+priv fn server_for(mock: str, mode: str) -> ServerInfo {
+    let argv: Vec<str> = Vec.new()
+    argv.push(mock.clone())
+    argv.push(mode.clone())
+    ServerInfo { argv, cwd: "", protocol_version: .None }
+}
+
+priv fn feed_client_session() needs { std.sys.Stdio.CaptureControl } fails { std.json.Bad } {
+    std.sys.Stdio.Capture.feed_text(initialize_request(.V2025_11_25, 1i64))
+    std.sys.Stdio.Capture.feed_text(initialized_notification())
+    std.sys.Stdio.Capture.feed_text(tools_list_request(2i64))
+    std.sys.Stdio.Capture.feed_text(tools_call_request(3i64, "echo", .None)?)
+}
+
+@tag("integration")
+@timeout(ms: 60000)
+test "integration wrap records a session and replay passes then diverges on drift" {
+    let mock: str = provide { std.sys.SystemEnv } { mock_server_path() }
+    std.test.assert_eq("MOCK_SERVER is set", mock.len > 0u64, true)
+    provide { std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "mcpcheck-e1")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let bundle_dir: str = std.r#test.TempDir.join(td, "bundle")?
+        feed_client_session()?
+        let ok_server: ServerInfo = server_for(mock, "ok")
+        let outcome: WrapOutcome = run_wrap(ok_server, bundle_dir, mcp.DEFAULT_MAX_MESSAGE_BYTES, 5000u64)?
+        assert !outcome.incomplete
+        assert outcome.frame_count == 7u64
+        let bundle: Bundle = load_bundle(bundle_dir, DEFAULT_MAX_BUNDLE_BYTES)?
+        assert bundle.manifest.frame_count == outcome.frame_count
+        assert bundle.manifest.server.protocol_version == .Some("2025-11-25")
+        assert bundle.manifest.exit.kind is .Code
+        assert bundle.manifest.exit.value == 0u64
+
+        let pass: Result = run_replay(bundle_dir, ok_server, 5000u64, DEFAULT_MAX_BUNDLE_BYTES)?
+        assert pass.status is .Pass
+        let pass_again: Result = run_replay(bundle_dir, ok_server, 5000u64, DEFAULT_MAX_BUNDLE_BYTES)?
+        assert pass_again.status is .Pass
+
+        let drift: Result = run_replay(bundle_dir, server_for(mock, "schema-drift"), 5000u64, DEFAULT_MAX_BUNDLE_BYTES)?
+        assert drift.status is .Fail
+        assert drift.failure_class == "frame-mismatch"
+        assert drift.message.contains("frame mismatch")
+        assert drift.details.contains("request: method=tools/list id=2")
+        assert drift.details.contains("JSON diff:")
+
+        let mismatch: Result = run_replay(bundle_dir, server_for(mock, "exit-1"), 5000u64, DEFAULT_MAX_BUNDLE_BYTES)?
+        assert mismatch.status is .Fail
+        assert mismatch.failure_class == "exit-status-mismatch"
+    }
+}
+
+@tag("integration")
+@timeout(ms: 60000)
+test "integration replay classifies timeout extra frame and early exit" {
+    let mock: str = provide { std.sys.SystemEnv } { mock_server_path() }
+    std.test.assert_eq("MOCK_SERVER is set", mock.len > 0u64, true)
+    provide { std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "mcpcheck-e1")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let bundle_dir: str = std.r#test.TempDir.join(td, "bundle")?
+        feed_client_session()?
+        let ok_server: ServerInfo = server_for(mock, "ok")
+        let outcome: WrapOutcome = run_wrap(ok_server, bundle_dir, mcp.DEFAULT_MAX_MESSAGE_BYTES, 5000u64)?
+        assert !outcome.incomplete
+
+        let hang: Result = run_replay(bundle_dir, server_for(mock, "hang"), 300u64, DEFAULT_MAX_BUNDLE_BYTES)?
+        assert hang.status is .Fail
+        assert hang.failure_class == "timeout"
+        assert hang.duration_ms < 5000u64
+
+        let extra: Result = run_replay(bundle_dir, server_for(mock, "extra-frame"), 5000u64, DEFAULT_MAX_BUNDLE_BYTES)?
+        assert extra.status is .Fail
+        assert extra.failure_class == "unexpected-frame"
+
+        let crash: Result = run_replay(bundle_dir, server_for(mock, "crash-mid"), 5000u64, DEFAULT_MAX_BUNDLE_BYTES)?
+        assert crash.status is .Fail
+        assert crash.failure_class == "unexpected-exit"
+
+        let slow: Result = run_replay(bundle_dir, server_for(mock, "slow"), 100u64, DEFAULT_MAX_BUNDLE_BYTES)?
+        assert slow.status is .Fail
+        assert slow.failure_class == "timeout"
+
+        // Repeated timeouts stay bounded and leave no trapped child behind.
+        for _ in 0..3u64 {
+            let again: Result = run_replay(bundle_dir, server_for(mock, "hang"), 200u64, DEFAULT_MAX_BUNDLE_BYTES)?
+            assert again.failure_class == "timeout"
+        }
+
+        // Wrap edge paths: stderr stays out of stdout, an early-exiting server is recorded as
+        // an incomplete bundle, and a hanging server after stdin EOF hits the shutdown deadline.
+        let noisy_dir: str = std.r#test.TempDir.join(td, "noisy")?
+        feed_client_session()?
+        let noisy_outcome: WrapOutcome = run_wrap(server_for(mock, "noisy-stderr"), noisy_dir, mcp.DEFAULT_MAX_MESSAGE_BYTES, 5000u64)?
+        assert !noisy_outcome.incomplete
+        let noisy_bundle: Bundle = load_bundle(noisy_dir, DEFAULT_MAX_BUNDLE_BYTES)?
+        assert noisy_bundle.stderr.len() > 0u64
+        assert run_replay(noisy_dir, server_for(mock, "noisy-stderr"), 5000u64, DEFAULT_MAX_BUNDLE_BYTES)?.status is .Pass
+
+        let early_dir: str = std.r#test.TempDir.join(td, "early")?
+        feed_client_session()?
+        let early_outcome: WrapOutcome = run_wrap(server_for(mock, "exit-early"), early_dir, mcp.DEFAULT_MAX_MESSAGE_BYTES, 5000u64)?
+        assert early_outcome.incomplete
+        assert early_outcome.exit.value == 1u64
+        let early_bundle: Bundle = load_bundle(early_dir, DEFAULT_MAX_BUNDLE_BYTES)?
+        assert early_bundle.manifest.incomplete
+        assert early_bundle.manifest.exit.kind is .Code
+        assert early_bundle.manifest.exit.value == 1u64
+
+        let hang_dir: str = std.r#test.TempDir.join(td, "hang")?
+        feed_client_session()?
+        let hang_outcome: WrapOutcome = run_wrap(server_for(mock, "hang"), hang_dir, mcp.DEFAULT_MAX_MESSAGE_BYTES, 500u64)?
+        assert hang_outcome.incomplete
+        assert hang_outcome.exit.kind is .NotReaped
+        let hang_bundle: Bundle = load_bundle(hang_dir, DEFAULT_MAX_BUNDLE_BYTES)?
+        assert hang_bundle.manifest.incomplete
+        assert hang_bundle.manifest.exit.kind is .NotReaped
+    }
+}
+
+@tag("integration")
+@timeout(ms: 120000)
+test "integration conform runs the full 2025-11-25 table against the ok server" {
+    let mock: str = provide { std.sys.SystemEnv } { mock_server_path() }
+    std.test.assert_eq("MOCK_SERVER is set", mock.len > 0u64, true)
+    provide { std.sys.SystemProcess } {
+        let results: Vec<Result> = run_conform("2025-11-25", server_for(mock, "ok"), 5000u64)?
+        assert results.len() == 12u64
+        assert results[0].id == "framing/single-line-json"
+        assert results[2].id == "jsonrpc/invalid-request"
+        assert results[8].id == "handshake/initialize"
+        assert results[11].id == "tools/call-unknown"
+        for r in results.view_of() {
+            std.test.assert_eq("check ${r.id} passes", r.status is .Pass, true)
+        }
+    }
+}
+
+@tag("integration")
+@timeout(ms: 180000)
+test "integration conform all executes thirty five cases and passes on ok" {
+    let mock: str = provide { std.sys.SystemEnv } { mock_server_path() }
+    std.test.assert_eq("MOCK_SERVER is set", mock.len > 0u64, true)
+    provide { std.sys.SystemProcess } {
+        let results: Vec<Result> = run_conform("all", server_for(mock, "ok"), 5000u64)?
+        assert results.len() == 35u64
+        let failures: Vec<str> = Vec.new()
+        for r in results.view_of() {
+            if r.status is .Fail {
+                failures.push("${r.protocol_version}/${r.id}: ${r.message}")
+            }
+        }
+        std.test.assert_eq("no failures across the matrix", failures.len(), 0u64)
+        let handshakes: u64 = 0u64
+        let moderns: u64 = 0u64
+        for r in results.view_of() {
+            if r.protocol_version == "2026-07-28" {
+                moderns += 1u64
+            } else {
+                handshakes += 1u64
+            }
+        }
+        assert handshakes == 24u64
+        assert moderns == 11u64
+    }
+}
+
+@tag("integration")
+@timeout(ms: 60000)
+test "integration cli replay writes junit and maps exit codes" {
+    let mock: str = provide { std.sys.SystemEnv } { mock_server_path() }
+    let bin: str = provide { std.sys.SystemEnv } { mcpcheck_path() }
+    std.test.assert_eq("MOCK_SERVER is set", mock.len > 0u64, true)
+    std.test.assert_eq("MCPCHECK_BIN is set", bin.len > 0u64, true)
+    provide { std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "mcpcheck-e1")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let bundle_dir: str = std.r#test.TempDir.join(td, "bundle")?
+        let junit_path: str = std.r#test.TempDir.join(td, "replay.xml")?
+    let sarif_path: str = std.r#test.TempDir.join(td, "replay.sarif")?
+        feed_client_session()?
+        let ok_server: ServerInfo = server_for(mock, "ok")
+        let outcome: WrapOutcome = run_wrap(ok_server, bundle_dir, mcp.DEFAULT_MAX_MESSAGE_BYTES, 5000u64)?
+        assert !outcome.incomplete
+
+        let cmd: std.sys.Command = std.sys.command(bin)
+        std.sys.arg(mut cmd, "replay")
+        std.sys.arg(mut cmd, "--bundle")
+        std.sys.arg(mut cmd, bundle_dir)
+        std.sys.arg(mut cmd, "--junit")
+        std.sys.arg(mut cmd, junit_path)
+        std.sys.arg(mut cmd, "--sarif")
+        std.sys.arg(mut cmd, sarif_path)
+        std.sys.arg(mut cmd, "--ci")
+        std.sys.arg(mut cmd, "--")
+        std.sys.arg(mut cmd, mock)
+        std.sys.arg(mut cmd, "ok")
+        let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let child: std.sys.IoChild = std.sys.spawn_io(cmd, opts)?
+        let out: std.sys.Output = std.sys.IoChild.close(move child)?
+        assert out.status is .Code { code: 0u8 }
+        let report: str = std.sys.Fs.read_regular_bounded(junit_path, 1_048_576u64)?.into_str_lossy()
+        assert report.contains("tests=\"1\"")
+        assert report.contains("failures=\"0\"")
+        assert report.contains("name=\"replay\"")
+        let sarif_ok: str = std.sys.Fs.read_regular_bounded(sarif_path, 1_048_576u64)?.into_str_lossy()
+        assert sarif_ok.contains("\"version\":\"2.1.0\"")
+        assert sarif_ok.contains("\"results\":[]")
+
+        let drift_cmd: std.sys.Command = std.sys.command(bin)
+        std.sys.arg(mut drift_cmd, "replay")
+        std.sys.arg(mut drift_cmd, "--bundle")
+        std.sys.arg(mut drift_cmd, bundle_dir)
+        std.sys.arg(mut drift_cmd, "--junit")
+        std.sys.arg(mut drift_cmd, junit_path)
+        std.sys.arg(mut drift_cmd, "--sarif")
+        std.sys.arg(mut drift_cmd, sarif_path)
+        std.sys.arg(mut drift_cmd, "--ci")
+        std.sys.arg(mut drift_cmd, "--")
+        std.sys.arg(mut drift_cmd, mock)
+        std.sys.arg(mut drift_cmd, "schema-drift")
+        let drift_child: std.sys.IoChild = std.sys.spawn_io(drift_cmd, opts)?
+        let drift_out: std.sys.Output = std.sys.IoChild.close(move drift_child)?
+        assert drift_out.status is .Code { code: 1u8 }
+        let drift_report: str = std.sys.Fs.read_regular_bounded(junit_path, 1_048_576u64)?.into_str_lossy()
+        assert drift_report.contains("failures=\"1\"")
+        assert drift_report.contains("frame-mismatch") == false || drift_report.contains("frame mismatch")
+        let drift_sarif: str = std.sys.Fs.read_regular_bounded(sarif_path, 1_048_576u64)?.into_str_lossy()
+        assert drift_sarif.contains("\"ruleId\":\"replay/frame-mismatch\"")
+        assert drift_sarif.contains("\"level\":\"error\"")
+    }
+}
+
+priv fn open_fd_count() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("/proc/self/fd")?
+    entries.len()
+}
+
+@tag("integration")
+@target(os = "linux")
+@timeout(ms: 60000)
+test "integration repeated timeouts leave no fd growth" {
+    let mock: str = provide { std.sys.SystemEnv } { mock_server_path() }
+    std.test.assert_eq("MOCK_SERVER is set", mock.len > 0u64, true)
+    provide { std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "mcpcheck-e1")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let bundle_dir: str = std.r#test.TempDir.join(td, "bundle")?
+        feed_client_session()?
+        let ok_server: ServerInfo = server_for(mock, "ok")
+        let outcome: WrapOutcome = run_wrap(ok_server, bundle_dir, mcp.DEFAULT_MAX_MESSAGE_BYTES, 5000u64)?
+        assert !outcome.incomplete
+        let before: u64 = open_fd_count()?
+        for _ in 0..5u64 {
+            let again: Result = run_replay(bundle_dir, server_for(mock, "hang"), 200u64, DEFAULT_MAX_BUNDLE_BYTES)?
+            assert again.failure_class == "timeout"
+        }
+        let after: u64 = open_fd_count()?
+        std.test.assert_eq("no fd growth after repeated timeouts", after <= before, true)
+    }
+}
+
+@tag("integration")
+@timeout(ms: 60000)
+test "integration conform targeted bug modes fail their intended checks" {
+    let mock: str = provide { std.sys.SystemEnv } { mock_server_path() }
+    std.test.assert_eq("MOCK_SERVER is set", mock.len > 0u64, true)
+    provide { std.sys.SystemProcess } {
+        // wrong-error answers the invalid-params probe with -32601 instead of -32602.
+        let handshake_checks: Vec<Check> = checks_for(.V2025_11_25)
+        let wrong: Option<Result> = .None
+        for c in handshake_checks.view_of() {
+            if c.id == "jsonrpc/invalid-params" {
+                wrong = .Some(run_check(c, .V2025_11_25, server_for(mock, "wrong-error"), 5000u64)?)
+            }
+        }
+        match wrong {
+            .Some(r) => {
+                std.test.assert_eq("wrong-error fails C05", r.status is .Fail, true)
+                std.test.assert_eq("wrong-error class", r.failure_class, "check-failed")
+                std.test.assert_eq("wrong-error message", r.message.contains("-32602"), true)
+            },
+            .None => std.test.assert_eq("C05 check exists", false, true),
+        }
+
+        // missing-init-gate answers tools/list before initialize with a success result.
+        let gate: Option<Result> = .None
+        for c in handshake_checks.view_of() {
+            if c.id == "handshake/pre-init-gate" {
+                gate = .Some(run_check(c, .V2025_11_25, server_for(mock, "missing-init-gate"), 5000u64)?)
+            }
+        }
+        match gate {
+            .Some(r) => {
+                std.test.assert_eq("missing-init-gate fails C10", r.status is .Fail, true)
+                std.test.assert_eq("missing-init-gate class", r.failure_class, "check-failed")
+            },
+            .None => std.test.assert_eq("C10 check exists", false, true),
+        }
+
+        // oversize-reject implements the reference oversized-frame behavior, so C07 passes.
+        let oversize: Option<Result> = .None
+        for c in handshake_checks.view_of() {
+            if c.id == "limits/oversized-frame" {
+                oversize = .Some(run_check(c, .V2025_11_25, server_for(mock, "oversize-reject"), 5000u64)?)
+            }
+        }
+        match oversize {
+            .Some(r) => std.test.assert_eq("oversize-reject passes C07", r.status is .Pass, true),
+            .None => std.test.assert_eq("C07 check exists", false, true),
+        }
+
+        // malformed-line answers the invalid-UTF-8 probe with a non-JSON response.
+        let malformed: Option<Result> = .None
+        for c in handshake_checks.view_of() {
+            if c.id == "encoding/bad-utf8" {
+                malformed = .Some(run_check(c, .V2025_11_25, server_for(mock, "malformed-line"), 5000u64)?)
+            }
+        }
+        match malformed {
+            .Some(r) => {
+                std.test.assert_eq("malformed-line fails C06", r.status is .Fail, true)
+                std.test.assert_eq("malformed-line class", r.failure_class, "check-failed")
+            },
+            .None => std.test.assert_eq("C06 check exists", false, true),
+        }
+
+        // modern-bad-envelope answers server/discover without the modern result envelope.
+        let modern_checks: Vec<Check> = checks_for(.V2026_07_28)
+        let envelope: Option<Result> = .None
+        for c in modern_checks.view_of() {
+            if c.id == "modern/stateless-discover" {
+                envelope = .Some(run_check(c, .V2026_07_28, server_for(mock, "modern-bad-envelope"), 5000u64)?)
+            }
+        }
+        match envelope {
+            .Some(r) => {
+                std.test.assert_eq("modern-bad-envelope fails C13", r.status is .Fail, true)
+                std.test.assert_eq("modern-bad-envelope class", r.failure_class, "check-failed")
+                std.test.assert_eq("modern-bad-envelope message", r.message.contains("resultType"), true)
+            },
+            .None => std.test.assert_eq("C13 check exists", false, true),
+        }
+    }
+}
+
+priv fn token_from(text: str) -> str {
+    let start: u64 = std.text.find_from(text, "bt1_", 0u64) ?? text.len
+    if start >= text.len {
+        return "".clone()
+    }
+    let raw: [u8] = text
+    let end: u64 = start
+    while end < text.len && raw[end] != '\n' && raw[end] != ' ' {
+        end += 1u64
+    }
+    text[start..end].clone()
+}
+
+@tag("integration")
+@timeout(ms: 120000)
+test "integration fuzz ok is clean and crash-on-schema-edge shrinks and replays" {
+    let mock: str = provide { std.sys.SystemEnv } { mock_server_path() }
+    std.test.assert_eq("MOCK_SERVER is set", mock.len > 0u64, true)
+    provide { std.sys.SystemProcess } {
+        let ok_result: Result = run_fuzz(7u64, 3u64, 10000u64, 4u64, .V2025_11_25, server_for(mock, "ok"), 2000u64, 64u64, .None)?
+        std.test.assert_eq("ok fuzz passes", ok_result.status is .Pass, true)
+        std.test.assert_eq("ok fuzz ran all cases", ok_result.message.contains("executed 3"), true)
+
+        // A server that emits a notification before each tool reply is still parsed correctly.
+        let notify_result: Result = run_fuzz(7u64, 3u64, 10000u64, 4u64, .V2025_11_25, server_for(mock, "notify-before"), 2000u64, 64u64, .None)?
+        std.test.assert_eq("notify-before fuzz passes", notify_result.status is .Pass, true)
+        std.test.assert_eq("notify-before ran all cases", notify_result.message.contains("executed 3"), true)
+
+        let crash_server: ServerInfo = server_for(mock, "crash-on-schema-edge")
+        let finding: Result = run_fuzz(7u64, 10u64, 10000u64, 4u64, .V2025_11_25, crash_server, 2000u64, 64u64, .None)?
+        std.test.assert_eq("crash finding", finding.status is .Fail, true)
+        std.test.assert_eq("crash class", finding.failure_class, "crash")
+        std.test.assert_eq("witness token present", finding.details.contains("witness token: bt1_"), true)
+        std.test.assert_eq("witness minimal draws", finding.details.contains("draws: 4"), true)
+        std.test.assert_eq("shrink finished", finding.details.contains("exhausted: false"), true)
+
+        // Same seed and server produce the same finding class, message and witness.
+        let again: Result = run_fuzz(7u64, 10u64, 10000u64, 4u64, .V2025_11_25, crash_server, 2000u64, 64u64, .None)?
+        std.test.assert_eq("deterministic class", again.failure_class, finding.failure_class)
+        std.test.assert_eq("deterministic message", again.message, finding.message)
+        std.test.assert_eq("deterministic witness", again.details, finding.details)
+
+        let token: str = token_from(finding.details)
+        std.test.assert_eq("token prefix", token.starts_with("bt1_"), true)
+        let repro: Result = run_fuzz(1u64, 1u64, 0u64, 4u64, .V2025_11_25, crash_server, 2000u64, 64u64, .Some(token.clone()))?
+        std.test.assert_eq("replay reproduces crash", repro.status is .Fail, true)
+        std.test.assert_eq("replay class", repro.failure_class, "crash")
+        std.test.assert_eq("replay message", repro.message.contains("replay finding"), true)
+        let clean_replay: Result = run_fuzz(1u64, 1u64, 0u64, 4u64, .V2025_11_25, server_for(mock, "ok"), 2000u64, 64u64, .Some(token.clone()))?
+        std.test.assert_eq("replay on ok passes", clean_replay.status is .Pass, true)
+
+        // Budget 0 still reports a witness and marks exhausted.
+        let budgeted: Result = run_fuzz(7u64, 10u64, 10000u64, 4u64, .V2025_11_25, crash_server, 2000u64, 0u64, .None)?
+        std.test.assert_eq("budget finding", budgeted.status is .Fail, true)
+        std.test.assert_eq("budget exhausted", budgeted.details.contains("exhausted: true"), true)
+        std.test.assert_eq("budget steps zero", budgeted.details.contains("steps: 0"), true)
+    }
+}
+
+@tag("integration")
+@timeout(ms: 120000)
+test "integration cli fuzz writes junit and sarif and maps exit one" {
+    let mock: str = provide { std.sys.SystemEnv } { mock_server_path() }
+    let bin: str = provide { std.sys.SystemEnv } { mcpcheck_path() }
+    std.test.assert_eq("MOCK_SERVER is set", mock.len > 0u64, true)
+    std.test.assert_eq("MCPCHECK_BIN is set", bin.len > 0u64, true)
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "mcpcheck-e1")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let junit_path: str = std.r#test.TempDir.join(td, "fuzz.xml")?
+        let sarif_path: str = std.r#test.TempDir.join(td, "fuzz.sarif")?
+        let cmd: std.sys.Command = std.sys.command(bin)
+        std.sys.arg(mut cmd, "fuzz")
+        std.sys.arg(mut cmd, "--seed")
+        std.sys.arg(mut cmd, "7")
+        std.sys.arg(mut cmd, "--cases")
+        std.sys.arg(mut cmd, "10")
+        std.sys.arg(mut cmd, "--shrink-steps")
+        std.sys.arg(mut cmd, "64")
+        std.sys.arg(mut cmd, "--timeout-ms")
+        std.sys.arg(mut cmd, "2000")
+        std.sys.arg(mut cmd, "--junit")
+        std.sys.arg(mut cmd, junit_path)
+        std.sys.arg(mut cmd, "--sarif")
+        std.sys.arg(mut cmd, sarif_path)
+        std.sys.arg(mut cmd, "--")
+        std.sys.arg(mut cmd, mock)
+        std.sys.arg(mut cmd, "crash-on-schema-edge")
+        let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let child: std.sys.IoChild = std.sys.spawn_io(cmd, opts)?
+        let out: std.sys.Output = std.sys.IoChild.close(move child)?
+        std.test.assert_eq("fuzz exit 1", out.status is .Code { code: 1u8 }, true)
+        let report: str = std.sys.Fs.read_regular_bounded(junit_path, 1_048_576u64)?.into_str_lossy()
+        std.test.assert_eq("junit failure", report.contains("failures=\"1\""), true)
+        std.test.assert_eq("junit name", report.contains("name=\"fuzz\""), true)
+        let sarif: str = std.sys.Fs.read_regular_bounded(sarif_path, 1_048_576u64)?.into_str_lossy()
+        std.test.assert_eq("sarif crash rule", sarif.contains("\"ruleId\":\"fuzz/crash\""), true)
+        std.test.assert_eq("sarif version", sarif.contains("\"version\":\"2.1.0\""), true)
+    }
+}
+
+@tag("integration")
+@timeout(ms: 120000)
+test "integration cli harness errors exit two" {
+    let mock: str = provide { std.sys.SystemEnv } { mock_server_path() }
+    let bin: str = provide { std.sys.SystemEnv } { mcpcheck_path() }
+    std.test.assert_eq("MOCK_SERVER is set", mock.len > 0u64, true)
+    std.test.assert_eq("MCPCHECK_BIN is set", bin.len > 0u64, true)
+    provide { std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "mcpcheck-e1")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+
+        let missing_cmd: std.sys.Command = std.sys.command(bin)
+        std.sys.arg(mut missing_cmd, "replay")
+        let missing_child: std.sys.IoChild = std.sys.spawn_io(missing_cmd, opts)?
+        let missing_out: std.sys.Output = std.sys.IoChild.close(move missing_child)?
+        std.test.assert_eq("missing server exit 2", missing_out.status is .Code { code: 2u8 }, true)
+        std.test.assert_eq("missing server message", missing_out.stderr.contains("missing server command"), true)
+
+        let bad_cmd: std.sys.Command = std.sys.command(bin)
+        std.sys.arg(mut bad_cmd, "bogus")
+        std.sys.arg(mut bad_cmd, "--")
+        std.sys.arg(mut bad_cmd, mock)
+        std.sys.arg(mut bad_cmd, "ok")
+        let bad_child: std.sys.IoChild = std.sys.spawn_io(bad_cmd, opts)?
+        let bad_out: std.sys.Output = std.sys.IoChild.close(move bad_child)?
+        std.test.assert_eq("unknown subcommand exit 2", bad_out.status is .Code { code: 2u8 }, true)
+
+        let bundle_cmd: std.sys.Command = std.sys.command(bin)
+        std.sys.arg(mut bundle_cmd, "replay")
+        std.sys.arg(mut bundle_cmd, "--bundle")
+        std.sys.arg(mut bundle_cmd, "/nonexistent-mcpcheck-bundle")
+        std.sys.arg(mut bundle_cmd, "--")
+        std.sys.arg(mut bundle_cmd, mock)
+        std.sys.arg(mut bundle_cmd, "ok")
+        let bundle_child: std.sys.IoChild = std.sys.spawn_io(bundle_cmd, opts)?
+        let bundle_out: std.sys.Output = std.sys.IoChild.close(move bundle_child)?
+        std.test.assert_eq("missing bundle exit 2", bundle_out.status is .Code { code: 2u8 }, true)
+        std.test.assert_eq("missing bundle message", bundle_out.stderr.contains("bundle"), true)
+
+        // Record a valid bundle, then make the JUnit path unwritable.
+        let bundle_dir: str = std.r#test.TempDir.join(td, "bundle")?
+        feed_client_session()?
+        let ok_server: ServerInfo = server_for(mock, "ok")
+        let outcome: WrapOutcome = run_wrap(ok_server, bundle_dir, mcp.DEFAULT_MAX_MESSAGE_BYTES, 5000u64)?
+        assert !outcome.incomplete
+        let junit_cmd: std.sys.Command = std.sys.command(bin)
+        std.sys.arg(mut junit_cmd, "replay")
+        std.sys.arg(mut junit_cmd, "--bundle")
+        std.sys.arg(mut junit_cmd, bundle_dir)
+        std.sys.arg(mut junit_cmd, "--junit")
+        std.sys.arg(mut junit_cmd, "/nonexistent-dir-mcpcheck/junit.xml")
+        std.sys.arg(mut junit_cmd, "--ci")
+        std.sys.arg(mut junit_cmd, "--")
+        std.sys.arg(mut junit_cmd, mock)
+        std.sys.arg(mut junit_cmd, "ok")
+        let junit_child: std.sys.IoChild = std.sys.spawn_io(junit_cmd, opts)?
+        let junit_out: std.sys.Output = std.sys.IoChild.close(move junit_child)?
+        std.test.assert_eq("unwritable junit exit 2", junit_out.status is .Code { code: 2u8 }, true)
+        std.test.assert_eq("unwritable junit message", junit_out.stderr.contains("JUnit"), true)
+    }
+}

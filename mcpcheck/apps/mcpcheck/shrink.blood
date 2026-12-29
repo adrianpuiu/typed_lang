@@ -1,0 +1,50 @@
+namespace mcpcheck
+
+/// The shrunk witness and replay-budget accounting.
+pub struct ShrinkResult {
+    pub draws: Vec<u64>
+    pub steps: u64
+    pub accepted: u64
+    pub exhausted: bool
+}
+
+/// Pull-based shrink driver over `std.tape.ShrinkCursor`: the shell asks for the next candidate
+/// tape, replays it, and reports whether the same failure class still occurs.
+pub struct ShrinkDriver {
+    priv cursor: std.tape.ShrinkCursor
+}
+
+pub fn ShrinkDriver.new(move failing_tape: std.Tape, max_steps: u64) -> ShrinkDriver {
+    let cursor: std.tape.ShrinkCursor = std.tape.ShrinkCursor.new(move failing_tape, max_steps)
+    ShrinkDriver { cursor }
+}
+
+pub fn ShrinkDriver.next(mut d: ShrinkDriver) -> Option<std.Tape> {
+    d.cursor.next_candidate()
+}
+
+/// Adopts an accepted candidate tape (whose spans were marked during its replay).
+pub fn ShrinkDriver.accept(mut d: ShrinkDriver, move tape: std.Tape) -> bool {
+    d.cursor.record_tape(move tape)
+}
+
+pub fn ShrinkDriver.reject(mut d: ShrinkDriver) {
+    d.cursor.record_reject()
+}
+
+/// Finishes the shrink and returns the best witness draws plus budget statistics.
+pub fn ShrinkDriver.finish(d: ShrinkDriver) -> ShrinkResult {
+    let draws: Vec<u64> = std.Tape.used_draws(d.cursor.best())
+    let stats: std.tape.ShrinkCursor.Stats = d.cursor.stats()
+    ShrinkResult { draws, steps: stats.steps, accepted: stats.accepted, exhausted: stats.exhausted }
+}
+
+/// The fixed-suite `bt1_` replay token for a fuzz witness.
+pub fn replay_token_for(seed: u64, draws: Vec<u64>) -> str {
+    std.tape.replay_token("mcpcheck.fuzz", seed, draws)
+}
+
+/// Decodes a `bt1_` token, failing `std.Malformed`/`std.Overflow` on bad input.
+pub fn decode_replay_token(token: str) -> std.tape.Replay fails { std.Malformed, std.Overflow } {
+    std.tape.decode_token(token)?
+}

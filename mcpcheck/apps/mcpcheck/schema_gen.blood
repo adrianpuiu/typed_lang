@@ -1,0 +1,612 @@
+namespace mcpcheck
+
+/// Default maximum calls drawn for one fuzz trial.
+pub const DEFAULT_MAX_CALLS: u64 = 4u64
+/// Maximum JSON Schema nesting the generator descends.
+pub const MAX_SCHEMA_DEPTH: u64 = 8u64
+/// Maximum generated array/object element count.
+pub const MAX_CONTAINER_LEN: u64 = 16u64
+/// Maximum generated string byte length.
+pub const MAX_STRING_LEN: u64 =256u64
+/// Maximum generated JSON bytes per call/trial.
+pub const MAX_JSON_BYTES: u64 = 65_536u64
+
+pub struct SchemaError {
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum DrawMode {
+    Valid
+    Boundary
+    Invalid
+}
+
+pub fn DrawMode.to_str(m: DrawMode) -> str {
+    match m {
+        .Valid => "valid",
+        .Boundary => "boundary",
+        .Invalid => "invalid",
+    }
+}
+
+pub struct ToolSchema {
+    pub name: str
+    pub schema: std.json.Value
+    pub unsupported: Vec<str>
+}
+
+pub struct CallPlan {
+    pub tool_index: u64
+    pub tool_name: str
+    pub mode: DrawMode
+    pub arguments_json: str
+    pub influenced_by_unsupported: bool
+}
+
+pub struct TrialPlan {
+    pub calls: Vec<CallPlan>
+    pub influenced_by_unsupported: bool
+}
+
+priv struct GenBudget {
+    bytes_left: u64
+}
+
+priv fn spend(mut b: GenBudget, n: u64) -> bool {
+    if b.bytes_left < n {
+        b.bytes_left = 0u64
+        return false
+    }
+    b.bytes_left -= n
+    true
+}
+
+priv fn known_keyword(k: str) -> bool {
+    if k == "type" || k == "properties" || k == "required" || k == "enum" || k == "const"
+        || k == "items" || k == "minItems" || k == "maxItems" || k == "minLength" || k == "maxLength"
+        || k == "minimum" || k == "maximum" || k == "default" || k == "anyOf" || k == "oneOf"
+        || k == "description" || k == "title" {
+        return true
+    }
+    false
+}
+
+priv fn push_unsupported(mut out: Vec<str>, name: str) {
+    for existing in out.view_of() {
+        if existing == name {
+            return
+        }
+    }
+    out.push(name.clone())
+}
+
+priv fn scan_schema(schema: std.json.Value, mut out: Vec<str>) {
+    if !(schema is .Object { .. }) {
+        return
+    }
+    match schema {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let key: str = keys.get(i).clone()
+                if !known_keyword(key) {
+                    push_unsupported(mut out, key)
+                    continue
+                }
+                let child: std.json.Value = values.get(i).clone()
+                if key == "properties" || key == "items" {
+                    if key == "properties" && child is .Object { .. } {
+                        match child {
+                            .Object { keys: pkeys, values: pvalues } => {
+                                let m: u64 = std.num.min<u64>(pkeys.len(), pvalues.len())
+                                for j in 0..m {
+                                    let prop: std.json.Value = pvalues.get(j).clone()
+                                    scan_schema(prop, mut out)
+                                }
+                            },
+                            _ => (),
+                        }
+                    } else if key == "items" {
+                        scan_schema(child, mut out)
+                    }
+                } else if key == "anyOf" || key == "oneOf" {
+                    if child is .List { .. } {
+                        for j in 0..child.len() {
+                            let branch = at_or_null(child, j)
+                            scan_schema(branch, mut out)
+                        }
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn get_opt(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let out: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(v.get(key)?)
+    } catch {
+        NotFound { .. } => Option<std.json.Value>.None,
+    }
+    out
+}
+
+priv fn at_or_null(v: std.json.Value, i: u64) -> std.json.Value {
+    let out: std.json.Value = try {
+        v.at(i)?
+    } catch {
+        NotFound { .. } => std.json.Value.Null,
+    }
+    out
+}
+
+priv fn obj_key(v: std.json.Value, i: u64) -> str {
+    match v {
+        .Object { keys, .. } => keys.get(i).clone(),
+        _ => "",
+    }
+}
+
+priv fn obj_val(v: std.json.Value, i: u64) -> std.json.Value {
+    match v {
+        .Object { values, .. } => values.get(i).clone(),
+        _ => .Null,
+    }
+}
+
+/// Parses a tools/list response line (body, no terminator) into tool schemas and records each
+/// tool's unsupported JSON Schema keywords.
+pub fn parse_tool_schemas(result_json: str) -> Vec<ToolSchema> fails { SchemaError } {
+    let v: std.json.Value = try {
+        std.json.Value.parse(result_json)?
+    } catch {
+        std.json.Bad { .. } => fail SchemaError { message: "tools/list response is not valid JSON" },
+    }
+    if !(v is .Object { .. }) {
+        fail SchemaError { message: "tools/list response is not a JSON object" }
+    }
+    let result: std.json.Value = match get_opt(v, "result") {
+        .Some(r) => r,
+        .None => fail SchemaError { message: "tools/list response has no result" },
+    }
+    let tools_v: std.json.Value = match get_opt(result, "tools") {
+        .Some(t) => t,
+        .None => fail SchemaError { message: "tools/list result has no tools array" },
+    }
+    if !(tools_v is .List { .. }) {
+        fail SchemaError { message: "tools/list result tools is not an array" }
+    }
+    let out: Vec<ToolSchema> = Vec.new()
+    for i in 0..tools_v.len() {
+        let entry: std.json.Value = at_or_null(tools_v, i)
+        if !(entry is .Object { .. }) {
+            fail SchemaError { message: "tool entry ${i} is not an object" }
+        }
+        let name: str = match get_opt(entry, "name") {
+            .Some(nv) => match nv {
+                .Str { value } => {
+                    if value.len == 0u64 {
+                        fail SchemaError { message: "tool entry ${i} has an empty name" }
+                    }
+                    value.clone()
+                },
+                _ => fail SchemaError { message: "tool entry ${i} name is not a string" },
+            },
+            .None => fail SchemaError { message: "tool entry ${i} has no name" },
+        }
+        let schema: std.json.Value = match get_opt(entry, "inputSchema") {
+            .Some(sv) => sv,
+            .None => fail SchemaError { message: "tool $name has no inputSchema" },
+        }
+        if !(schema is .Object { .. }) {
+            fail SchemaError { message: "tool $name inputSchema is not an object" }
+        }
+        let unsupported: Vec<str> = Vec.new()
+        scan_schema(schema, mut unsupported)
+        out.push(ToolSchema { name, schema, unsupported })
+    }
+    out
+}
+
+priv fn schema_type(schema: std.json.Value) -> str {
+    match get_opt(schema, "type") {
+        .Some(tv) => match tv {
+            .Str { value } => value.clone(),
+            _ => "",
+        },
+        .None => {
+            if get_opt(schema, "properties") is .Some(_) {
+                "object"
+            } else if get_opt(schema, "items") is .Some(_) {
+                "array"
+            } else {
+                ""
+            }
+        },
+    }
+}
+
+priv fn schema_u64(schema: std.json.Value, key: str, fallback: u64) -> u64 {
+    match get_opt(schema, key) {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+priv fn schema_u64_opt(schema: std.json.Value, key: str) -> Option<u64> {
+    match get_opt(schema, key) {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+}
+
+priv fn schema_i64_opt(schema: std.json.Value, key: str) -> Option<i64> {
+    match get_opt(schema, key) {
+        .Some(v) => v.as_i64(),
+        .None => .None,
+    }
+}
+
+priv fn required_names(schema: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match get_opt(schema, "required") {
+        .Some(rv) => {
+            if rv is .List { .. } {
+                for i in 0..rv.len() {
+                    let entry = at_or_null(rv, i)
+                    match entry {
+                        .Str { value } => out.push(value.clone()),
+                        _ => (),
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn wrong_type_for(type_name: str) -> std.json.Value {
+    if type_name == "object" {
+        return .Str { value: "not-an-object".clone() }
+    }
+    if type_name == "array" {
+        return .Str { value: "not-an-array".clone() }
+    }
+    if type_name == "string" {
+        return .Number { value: std.json.Number { text: "0".clone() } }
+    }
+    if type_name == "integer" || type_name == "number" {
+        return .Str { value: "not-a-number".clone() }
+    }
+    if type_name == "boolean" {
+        return .Str { value: "not-a-boolean".clone() }
+    }
+    if type_name == "null" {
+        return .Bool { value: true }
+    }
+    .Str { value: "wrong".clone() }
+}
+
+priv fn gen_string(mut tape: std.Tape, schema: std.json.Value, mode: DrawMode, mut budget: GenBudget) -> std.json.Value {
+    let lo_raw: u64 = schema_u64(schema, "minLength", 0u64)
+    let lo: u64 = if lo_raw > MAX_STRING_LEN { MAX_STRING_LEN } else { lo_raw }
+    let hi_field: Option<u64> = schema_u64_opt(schema, "maxLength")
+    let hi_declared: u64 = match hi_field {
+        .Some(m) => if m > MAX_STRING_LEN { MAX_STRING_LEN } else { m },
+        .None => {
+            let candidate: u64 = if lo + 8u64 > MAX_STRING_LEN { MAX_STRING_LEN } else { lo + 8u64 }
+            candidate
+        },
+    }
+    let hi: u64 = if hi_declared < lo { lo } else { hi_declared }
+    let drawn: u64 = if mode is .Boundary {
+        let edge: u64 = tape.pick(2u64)
+        if edge == 0u64 { lo } else { hi }
+    } else {
+        tape.uint_span(lo, hi)
+    }
+    let budget_cap: u64 = if budget.bytes_left > 2u64 { budget.bytes_left - 2u64 } else { 0u64 }
+    let len: u64 = std.num.min<u64>(drawn, budget_cap)
+    let _ = spend(mut budget, len + 2u64)
+    let text: str = std.text.repeat("a", len)
+    .Str { value: text }
+}
+
+priv fn gen_number(mut tape: std.Tape, schema: std.json.Value, mode: DrawMode, mut budget: GenBudget) -> std.json.Value {
+    let min_opt: Option<i64> = schema_i64_opt(schema, "minimum")
+    let max_opt: Option<i64> = schema_i64_opt(schema, "maximum")
+    if min_opt is .None && max_opt is .None {
+        match get_opt(schema, "default") {
+            .Some(dv) => {
+                if dv is .Number { .. } {
+                    let _ = spend(mut budget, 16u64)
+                    return dv.clone()
+                }
+            },
+            .None => (),
+        }
+    }
+    let lo: i64 = match min_opt {
+        .Some(m) => m,
+        .None => match max_opt {
+            .Some(mx) => mx - 100i64,
+            .None => 0i64,
+        },
+    }
+    let hi: i64 = match max_opt {
+        .Some(mx) => mx,
+        .None => match min_opt {
+            .Some(m) => m + 100i64,
+            .None => 100i64,
+        },
+    }
+    let lo2: i64 = if lo > hi { hi } else { lo }
+    let hi2: i64 = if lo > hi { lo } else { hi }
+    let value: i64 = if mode is .Boundary {
+        let edge: u64 = tape.pick(2u64)
+        if edge == 0u64 { lo2 } else { hi2 }
+    } else {
+        tape.int_span(lo2, hi2)
+    }
+    let _ = spend(mut budget, 8u64)
+    std.json.Value.from_i64(value)
+}
+
+priv fn gen_object(mut tape: std.Tape, schema: std.json.Value, mode: DrawMode, depth: u64, mut budget: GenBudget) -> std.json.Value {
+    let builder = std.json.object()
+    let props_opt: Option<std.json.Value> = get_opt(schema, "properties")
+    match props_opt {
+        .Some(props) => {
+            if props is .Object { .. } {
+                let required: Vec<str> = required_names(schema)
+                let n: u64 = props.len()
+                for i in 0..n {
+                    let key: str = obj_key(props, i)
+                    let is_required: bool = {
+                        let found: bool = false
+                        for r in required.view_of() {
+                            if r == key {
+                                found = true
+                            }
+                        }
+                        found
+                    }
+                    let include: bool = if mode is .Boundary { is_required } else { true }
+                    if !include {
+                        continue
+                    }
+                    if !spend(mut budget, key.len + 4u64) {
+                        break
+                    }
+                    let prop_schema: std.json.Value = obj_val(props, i)
+                    let value: std.json.Value = gen_value(mut tape, prop_schema, mode, depth + 1u64, mut budget)
+                    builder.push(key, value)
+                }
+            }
+        },
+        .None => (),
+    }
+    builder.finish()
+}
+
+priv fn gen_array(mut tape: std.Tape, schema: std.json.Value, mode: DrawMode, depth: u64, mut budget: GenBudget) -> std.json.Value {
+    let min_raw: u64 = schema_u64(schema, "minItems", 0u64)
+    let lo: u64 = if min_raw > MAX_CONTAINER_LEN { MAX_CONTAINER_LEN } else { min_raw }
+    let max_opt: Option<u64> = schema_u64_opt(schema, "maxItems")
+    let hi_declared: u64 = match max_opt {
+        .Some(m) => if m > MAX_CONTAINER_LEN { MAX_CONTAINER_LEN } else { m },
+        .None => {
+            let candidate: u64 = if lo + 4u64 > MAX_CONTAINER_LEN { MAX_CONTAINER_LEN } else { lo + 4u64 }
+            candidate
+        },
+    }
+    let hi: u64 = if hi_declared < lo { lo } else { hi_declared }
+    let count: u64 = if mode is .Boundary {
+        let edge: u64 = tape.pick(2u64)
+        if edge == 0u64 { lo } else { hi }
+    } else {
+        tape.uint_span(lo, hi)
+    }
+    let items_schema: std.json.Value = match get_opt(schema, "items") {
+        .Some(v) => v,
+        .None => .Null,
+    }
+    let out = std.buf.new<std.json.Value>()
+    for _ in 0..count {
+        if budget.bytes_left < 8u64 {
+            break
+        }
+        let item: std.json.Value = gen_value(mut tape, items_schema.clone(), mode, depth + 1u64, mut budget)
+        out.push(move item)
+    }
+    .List { items: out }
+}
+
+priv fn gen_value(
+    mut tape: std.Tape,
+    schema: std.json.Value,
+    mode: DrawMode,
+    depth: u64,
+    mut budget: GenBudget,
+) -> std.json.Value {
+    if depth >= MAX_SCHEMA_DEPTH || !(schema is .Object { .. }) {
+        return .Null
+    }
+    if budget.bytes_left < 8u64 {
+        return .Null
+    }
+    match get_opt(schema, "const") {
+        .Some(cv) => return cv.clone(),
+        .None => (),
+    }
+    match get_opt(schema, "enum") {
+        .Some(ev) => {
+            if ev is .List { .. } && ev.len() > 0u64 {
+                let idx: u64 = if mode is .Boundary {
+                    let edge: u64 = tape.pick(2u64)
+                    if edge == 0u64 { 0u64 } else { ev.len() - 1u64 }
+                } else {
+                    tape.pick(ev.len())
+                }
+                return at_or_null(ev, idx)
+            }
+        },
+        .None => (),
+    }
+    match get_opt(schema, "anyOf") {
+        .Some(options) => {
+            if options is .List { .. } && options.len() > 0u64 {
+                let idx: u64 = tape.pick(options.len())
+                let branch = at_or_null(options, idx)
+                return gen_value(mut tape, branch, mode, depth + 1u64, mut budget)
+            }
+        },
+        .None => (),
+    }
+    match get_opt(schema, "oneOf") {
+        .Some(options) => {
+            if options is .List { .. } && options.len() > 0u64 {
+                let idx: u64 = tape.pick(options.len())
+                let branch = at_or_null(options, idx)
+                return gen_value(mut tape, branch, mode, depth + 1u64, mut budget)
+            }
+        },
+        .None => (),
+    }
+    let type_name: str = schema_type(schema)
+    if type_name == "object" {
+        return gen_object(mut tape, schema, mode, depth, mut budget)
+    }
+    if type_name == "array" {
+        return gen_array(mut tape, schema, mode, depth, mut budget)
+    }
+    if type_name == "string" {
+        return gen_string(mut tape, schema, mode, mut budget)
+    }
+    if type_name == "integer" || type_name == "number" {
+        return gen_number(mut tape, schema, mode, mut budget)
+    }
+    if type_name == "boolean" {
+        let _ = spend(mut budget, 5u64)
+        return .Bool { value: tape.bool() }
+    }
+    if type_name == "null" {
+        let _ = spend(mut budget, 4u64)
+        return .Null
+    }
+    .Null
+}
+
+priv fn gen_invalid(mut tape: std.Tape, schema: std.json.Value, mut budget: GenBudget) -> std.json.Value {
+    let type_name: str = schema_type(schema)
+    if type_name != "object" {
+        return wrong_type_for(type_name)
+    }
+    let strategy: u64 = tape.pick(3u64)
+    let required: Vec<str> = required_names(schema)
+    if strategy == 0u64 && required.len() > 0u64 {
+        let valid: std.json.Value = gen_value(mut tape, schema, .Valid, 0u64, mut budget)
+        match valid {
+            .Object { keys, values } => {
+                let omit_idx: u64 = tape.pick(required.len())
+                let omit_key: str = required[omit_idx].clone()
+                let out = std.json.object()
+                let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    let k: str = keys.get(i).clone()
+                    if k != omit_key {
+                        out.push(k, values.get(i).clone())
+                    }
+                }
+                return out.finish()
+            },
+            _ => return wrong_type_for("object"),
+        }
+    }
+    if strategy == 1u64 {
+        return wrong_type_for("object")
+    }
+    let valid: std.json.Value = gen_value(mut tape, schema, .Valid, 0u64, mut budget)
+    match valid {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                out.push(keys.get(i).clone(), values.get(i).clone())
+            }
+            out.push("__mcpcheck_unexpected", .Bool { value: true })
+            out.finish()
+        },
+        _ => wrong_type_for("object"),
+    }
+}
+
+/// Generates one arguments JSON text for `schema` using `tape`. Valid/boundary draws satisfy
+/// the supported schema subset; invalid draws omit a required field, use a wrong type, or add
+/// an unexpected field. Output is bounded by `MAX_JSON_BYTES`.
+pub fn generate_arguments(mut tape: std.Tape, schema: std.json.Value, mode: DrawMode) -> str {
+    let budget = GenBudget { bytes_left: MAX_JSON_BYTES }
+    let value: std.json.Value = match mode {
+        .Invalid => gen_invalid(mut tape, schema, mut budget),
+        .Valid => gen_value(mut tape, schema, .Valid, 0u64, mut budget),
+        .Boundary => gen_value(mut tape, schema, .Boundary, 0u64, mut budget),
+    }
+    let text: str = value.encode()
+    if text.len > MAX_JSON_BYTES {
+        return "{}".clone()
+    }
+    text
+}
+
+/// Draws one trial: sequence length in `1..=max_calls`, then for each call a tool index from
+/// `tape.pick(tools.len)`, an argument mode, and recursive schema draws. Each call's draws are
+/// marked as a shrink span under length slot 0. No tools or zero max calls draws nothing.
+pub fn draw_trial(mut tape: std.Tape, tools: [ToolSchema], max_calls: u64) -> TrialPlan {
+    let calls: Vec<CallPlan> = Vec.new()
+    let any_unsupported: bool = false
+    if tools.len == 0u64 || max_calls == 0u64 {
+        return TrialPlan { calls, influenced_by_unsupported: false }
+    }
+    let count: u64 = tape.pick(max_calls) + 1u64
+    let total_bytes: u64 = 0u64
+    for _ in 0..count {
+        let start: u64 = tape.used_draws().len()
+        let tool_index: u64 = tape.pick(tools.len)
+        let mode_draw: u64 = tape.pick(3u64)
+        let mode: DrawMode = if mode_draw == 0u64 {
+            .Valid
+        } else if mode_draw == 1u64 {
+            .Boundary
+        } else {
+            .Invalid
+        }
+        let tool: ToolSchema = tools[tool_index].clone()
+        let schema: std.json.Value = tool.schema.clone()
+        let args_text: str = generate_arguments(mut tape, schema, mode)
+        let bounded_args: str = if total_bytes + args_text.len > MAX_JSON_BYTES {
+            "{}".clone()
+        } else {
+            args_text
+        }
+        total_bytes += bounded_args.len
+        let call_influenced: bool = tool.unsupported.len() > 0u64
+        if call_influenced {
+            any_unsupported = true
+        }
+        calls.push(CallPlan {
+            tool_index,
+            tool_name: tool.name.clone(),
+            mode,
+            arguments_json: bounded_args,
+            influenced_by_unsupported: call_influenced,
+        })
+        tape.mark(0u64, start)
+    }
+    TrialPlan { calls, influenced_by_unsupported: any_unsupported }
+}

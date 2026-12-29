@@ -1,0 +1,23 @@
+namespace mcpcheck
+
+test "junit golden output with escaping and counts" {
+    let rs: Vec<Result> = Vec.new()
+    rs.push(Result.pass("replay", "replay.ok", "2025-11-25", 0))
+    rs.push(Result.fail("replay", "replay.drift", "2025-11-25", 1250, .FrameMismatch, "bad <frame> & \"quote\" 'apos'", "expected <a> & actual 'b'\u{1}"))
+    rs.push(Result.skip("replay", "replay.skip", "2025-11-25"))
+    let xml = junit_xml(rs.view_of())
+    let want = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites tests=\"3\" failures=\"1\" skipped=\"1\" time=\"1.250\">\n<testsuite name=\"mcpcheck.replay\" tests=\"3\" failures=\"1\" skipped=\"1\" time=\"1.250\">\n<testcase classname=\"mcpcheck.replay\" name=\"replay.ok\" time=\"0.000\"/>\n<testcase classname=\"mcpcheck.replay\" name=\"replay.drift\" time=\"1.250\"><failure message=\"bad &lt;frame&gt; &amp; &quot;quote&quot; &apos;apos&apos;\">expected &lt;a&gt; &amp; actual &apos;b&apos;</failure></testcase>\n<testcase classname=\"mcpcheck.replay\" name=\"replay.skip\" time=\"0.000\"><skipped/></testcase>\n</testsuite>\n</testsuites>\n"
+    assert xml == want
+}
+
+test "junit groups suites in first appearance order" {
+    let rs: Vec<Result> = Vec.new()
+    rs.push(Result.pass("conform", "C01", "2025-11-25", 2))
+    rs.push(Result.pass("replay", "replay", "2025-11-25", 3))
+    rs.push(Result.pass("conform", "C02", "2025-11-25", 4))
+    let xml = junit_xml(rs.view_of())
+    assert xml.contains("<testsuite name=\"mcpcheck.conform\" tests=\"2\" failures=\"0\" skipped=\"0\" time=\"0.006\">")
+    assert xml.contains("<testsuite name=\"mcpcheck.replay\" tests=\"1\" failures=\"0\" skipped=\"0\" time=\"0.003\">")
+    assert xml.contains("<testsuites tests=\"3\" failures=\"0\" skipped=\"0\" time=\"0.009\">")
+    assert xml.contains("<testcase classname=\"mcpcheck.conform\" name=\"C02\" time=\"0.004\"/>")
+}

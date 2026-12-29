@@ -1,0 +1,98 @@
+# mcpcheck E1 gate: Linux is the gate authority; macOS is a smoke lane.
+# The local analysis environment has no Clang, so native lanes only run here.
+name: mcpcheck-e1
+
+on:
+  push:
+    paths:
+      - "mcpcheck/**"
+      - ".github/workflows/mcpcheck-e1.yml"
+  pull_request:
+    paths:
+      - "mcpcheck/**"
+      - ".github/workflows/mcpcheck-e1.yml"
+  workflow_dispatch:
+
+jobs:
+  linux:
+    name: linux x86_64 (gate)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mcpcheck
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      - name: Install Blood 0.0.25
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Show toolchain
+        run: |
+          blood --version
+          clang --version
+
+      - name: Static check
+        run: blood check apps/mcpcheck fixtures/mock_server
+
+      # The VM lane skips host-effect tests: bundle codec I/O is tagged `native`
+      # and child-process scenarios are tagged `integration`.
+      - name: VM unit lane
+        run: blood test --engine vm --skip-tag native --skip-tag integration -k mcpcheck
+
+      - name: Build binaries
+        run: |
+          mkdir -p build
+          blood build mcpcheck.main -o build/mcpcheck
+          blood build mock_server.main -o build/mock_server
+          chmod +x build/mcpcheck build/mock_server
+
+      - name: Native unit + integration lane
+        env:
+          MCPCHECK_BIN: ${{ github.workspace }}/mcpcheck/build/mcpcheck
+          MOCK_SERVER: ${{ github.workspace }}/mcpcheck/build/mock_server
+          BLOOD_TEST_TIMEOUT_MS: "600000"
+        run: blood test --engine native -k mcpcheck --timeout 120
+
+      - name: Capability purity guard
+        run: |
+          ! grep -nE '\.Net|\.Ffi|\.Unsafe|\.Random|\.Db|allow_ffi' \
+            apps/mcpcheck/package.blood fixtures/mock_server/package.blood
+
+  macos-smoke:
+    name: macOS arm64 (smoke)
+    runs-on: macos-14
+    defaults:
+      run:
+        working-directory: mcpcheck
+    steps:
+      - uses: actions/checkout@v4
+
+      # macOS runners ship Clang via the Xcode command line tools; only verify it.
+      - name: Show toolchain
+        run: clang --version
+
+      - name: Install Blood 0.0.25
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Static check
+        run: blood check apps/mcpcheck fixtures/mock_server
+
+      - name: VM unit lane
+        run: blood test --engine vm --skip-tag native --skip-tag integration -k mcpcheck
+
+      - name: Native unit lane and build smoke
+        run: |
+          blood test --engine native --skip-tag integration -k mcpcheck --timeout 120
+          mkdir -p build
+          blood build mcpcheck.main -o build/mcpcheck
+          blood build mock_server.main -o build/mock_server
+          ./build/mcpcheck --version

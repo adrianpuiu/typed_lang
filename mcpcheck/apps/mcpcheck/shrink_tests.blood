@@ -1,0 +1,101 @@
+namespace mcpcheck
+
+/// Synthetic trial: length draw 1..=5 followed by that many (tool, flag) pairs. Fails when any
+/// call has tool 3 and flag 2. Marks each call span under length slot 0.
+priv fn synthetic_fails(mut t: std.Tape) -> bool {
+    let n: u64 = t.pick(5u64) + 1u64
+    let saw: bool = false
+    for _ in 0..n {
+        let start: u64 = t.used_draws().len()
+        let tool: u64 = t.pick(8u64)
+        let flag: u64 = t.pick(4u64)
+        t.mark(0u64, start)
+        if tool == 3u64 && flag == 2u64 {
+            saw = true
+        }
+    }
+    saw
+}
+
+priv fn failing_tape() -> std.Tape {
+    // length draw 3 => 4 calls; call 2 is tool 3/flag 2, other calls are unrelated.
+    let draws: Vec<u64> = Vec.new()
+    draws.push(3u64)
+    draws.push(1u64)
+    draws.push(0u64)
+    draws.push(3u64)
+    draws.push(2u64)
+    draws.push(5u64)
+    draws.push(1u64)
+    draws.push(0u64)
+    draws.push(3u64)
+    std.Tape.replaying(draws)
+}
+
+test "shrink removes unrelated calls and preserves the failure" {
+    let tape = failing_tape()
+    assert synthetic_fails(mut tape)
+    let driver = ShrinkDriver.new(move tape, 64u64)
+    loop {
+        match driver.next() {
+            .Some(cand) => {
+                if synthetic_fails(mut cand) {
+                    let _ = driver.accept(move cand)
+                } else {
+                    driver.reject()
+                }
+            },
+            .None => break,
+        }
+    }
+    let out = driver.finish()
+    let check = std.Tape.replaying(out.draws.clone())
+    assert synthetic_fails(mut check)
+    assert out.draws.len() <= 5u64
+    assert out.steps > 0u64
+    assert out.accepted > 0u64
+    assert !out.exhausted
+}
+
+test "shrink budget exhaustion is reported honestly" {
+    let tape = failing_tape()
+    assert synthetic_fails(mut tape)
+    let driver = ShrinkDriver.new(move tape, 1u64)
+    loop {
+        match driver.next() {
+            .Some(cand) => {
+                if synthetic_fails(mut cand) {
+                    let _ = driver.accept(move cand)
+                } else {
+                    driver.reject()
+                }
+            },
+            .None => break,
+        }
+    }
+    let out = driver.finish()
+    assert out.steps <= 1u64
+    assert out.exhausted
+    let check = std.Tape.replaying(out.draws.clone())
+    assert synthetic_fails(mut check)
+}
+
+test "shrink replay token round-trips and rejects malformed tokens" {
+    let draws: Vec<u64> = Vec.new()
+    draws.push(0u64)
+    draws.push(3u64)
+    draws.push(2u64)
+    let token = replay_token_for(7u64, draws.clone())
+    let replay = decode_replay_token(token)?
+    assert replay.suite == "mcpcheck.fuzz"
+    assert replay.seed == 7u64
+    assert replay.draws == draws
+    let failed: bool = try {
+        let _ = decode_replay_token("bt1_nope")?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+        std.Overflow {} => false,
+    }
+    assert failed
+}

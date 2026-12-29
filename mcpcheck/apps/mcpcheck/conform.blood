@@ -1,0 +1,1232 @@
+namespace mcpcheck
+
+/// Which MCP revisions a conformance check applies to.
+@derive(Copy, Eq, Show)
+pub enum Applicability {
+    All
+    Handshake
+    Modern
+}
+
+/// One conformance check definition: its stable id, applicability, and one-line description.
+@derive(Eq, Show)
+pub struct Check {
+    pub id: str
+    pub applicability: Applicability
+    pub description: str
+}
+
+/// All fifteen check definitions (C01–C15) in execution order. Eight are common to every
+/// revision, four are handshake-era only (C09–C12), and three are modern-only (C13–C15),
+/// which yields 35 cases for `--protocol all`.
+pub fn all_checks() -> Vec<Check> {
+    let checks: Vec<Check> = Vec.new()
+    checks.push(Check {
+        id: "framing/single-line-json",
+        applicability: .All,
+        description: "a session request yields exactly one stdout line that is a JSON-RPC 2.0 object with the request id",
+    })
+    checks.push(Check {
+        id: "jsonrpc/parse-error",
+        applicability: .All,
+        description: "a malformed JSON line yields error -32700",
+    })
+    checks.push(Check {
+        id: "jsonrpc/invalid-request",
+        applicability: .All,
+        description: "a request with id null and a batch array both yield error -32600",
+    })
+    checks.push(Check {
+        id: "jsonrpc/unknown-method",
+        applicability: .All,
+        description: "an unknown method yields error -32601",
+    })
+    checks.push(Check {
+        id: "jsonrpc/invalid-params",
+        applicability: .All,
+        description: "tools/call with non-object params yields error -32602",
+    })
+    checks.push(Check {
+        id: "encoding/bad-utf8",
+        applicability: .All,
+        description: "a line with invalid UTF-8 yields error -32700 and a following valid request succeeds",
+    })
+    checks.push(Check {
+        id: "limits/oversized-frame",
+        applicability: .All,
+        description: "a line over the 4 MiB default yields error -32600 and the server answers after resync",
+    })
+    checks.push(Check {
+        id: "tools/list-shape",
+        applicability: .All,
+        description: "tools/list returns a tools array with unique non-empty names and object inputSchema",
+    })
+    checks.push(Check {
+        id: "handshake/initialize",
+        applicability: .Handshake,
+        description: "initialize echoes the requested protocolVersion with capabilities and serverInfo objects",
+    })
+    checks.push(Check {
+        id: "handshake/pre-init-gate",
+        applicability: .Handshake,
+        description: "tools/list before initialize yields error -32600, not a success result",
+    })
+    checks.push(Check {
+        id: "handshake/ready-and-duplicate",
+        applicability: .Handshake,
+        description: "after initialization ping succeeds and a second initialize yields error -32600",
+    })
+    checks.push(Check {
+        id: "tools/call-unknown",
+        applicability: .Handshake,
+        description: "tools/call with an unknown name yields error -32602 and tools/list still succeeds",
+    })
+    checks.push(Check {
+        id: "modern/stateless-discover",
+        applicability: .Modern,
+        description: "server/discover succeeds statelessly and removed methods yield error -32601",
+    })
+    checks.push(Check {
+        id: "modern/unsupported-version",
+        applicability: .Modern,
+        description: "requesting a non-modern protocol version yields error -32022 with requested and supported data",
+    })
+    checks.push(Check {
+        id: "modern/meta-validation",
+        applicability: .Modern,
+        description: "missing clientCapabilities yields error -32602; complete _meta yields a cacheable modern result",
+    })
+    checks
+}
+
+/// The five E1 checks (C01, C02, C04, C08, C09), for callers that only need that subset.
+pub fn e1_checks() -> Vec<Check> {
+    let all: Vec<Check> = all_checks()
+    let keep: Vec<str> = [
+        "framing/single-line-json",
+        "jsonrpc/parse-error",
+        "jsonrpc/unknown-method",
+        "tools/list-shape",
+        "handshake/initialize",
+    ]
+    let out: Vec<Check> = Vec.new()
+    for c in all.view_of() {
+        for id in keep.view_of() {
+            if c.id == id {
+                out.push(c.clone())
+            }
+        }
+    }
+    out
+}
+
+/// True when `check` applies to `version`.
+pub fn applicable(check: Check, version: mcp.Version) -> bool {
+    match check.applicability {
+        .All => true,
+        .Handshake => version.era() is .Handshake,
+        .Modern => version.era() is .Modern,
+    }
+}
+
+/// The checks that apply to `version`, in execution order.
+pub fn checks_for(version: mcp.Version) -> Vec<Check> {
+    let all = all_checks()
+    let out: Vec<Check> = Vec.new()
+    for c in all.view_of() {
+        if applicable(c, version) {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+priv fn parse_line(line: str) -> Option<std.json.Value> {
+    parse_response_object(line)
+}
+
+/// C01: exactly one stdout line, a JSON-RPC 2.0 object whose id equals the request id.
+pub fn conform_c01_framing(lines: [str], request_id: i64) -> Option<str> {
+    if lines.len == 0u64 {
+        return .Some("no response line received")
+    }
+    if lines.len > 1u64 {
+        return .Some("expected exactly one stdout line, got ${lines.len}")
+    }
+    let line: str = lines[0].clone()
+    let v: std.json.Value = match parse_line(line) {
+        .Some(v) => v,
+        .None => return .Some("response line is not a JSON object"),
+    }
+    if !response_jsonrpc_ok(v) {
+        return .Some("jsonrpc field is not \"2.0\"")
+    }
+    if !response_id_strict(v, request_id) {
+        return .Some("response id does not match request id ${request_id}")
+    }
+    .None
+}
+
+/// C02: the response to a malformed JSON line is error -32700.
+pub fn conform_c02_parse_error(line: str) -> Option<str> {
+    let v: std.json.Value = match parse_line(line) {
+        .Some(v) => v,
+        .None => return .Some("response line is not a JSON object"),
+    }
+    if !response_jsonrpc_ok(v) {
+        return .Some("jsonrpc field is not \"2.0\"")
+    }
+    let want: i64 = jsonrpc.ERR_PARSE_ERROR.to_i64()
+    match response_error_code(v) {
+        .Some(code) => {
+            if code != want {
+                return .Some("expected error code ${want}, got ${code}")
+            }
+            .None
+        },
+        .None => .Some("expected error code ${want}, got no error object"),
+    }
+}
+
+/// C04: the response to `mcpcheck/unknown` is error -32601, with the request id when present.
+pub fn conform_c04_unknown_method(line: str, request_id: i64) -> Option<str> {
+    let v: std.json.Value = match parse_line(line) {
+        .Some(v) => v,
+        .None => return .Some("response line is not a JSON object"),
+    }
+    if !response_jsonrpc_ok(v) {
+        return .Some("jsonrpc field is not \"2.0\"")
+    }
+    if !response_id_lenient(v, request_id) {
+        return .Some("response id does not match request id ${request_id}")
+    }
+    let want: i64 = jsonrpc.ERR_METHOD_NOT_FOUND.to_i64()
+    match response_error_code(v) {
+        .Some(code) => {
+            if code != want {
+                return .Some("expected error code ${want}, got ${code}")
+            }
+            .None
+        },
+        .None => .Some("expected error code ${want}, got no error object"),
+    }
+}
+
+/// C08: `tools/list` result carries a `tools` array whose entries have unique non-empty
+/// string names and an `inputSchema` object with `"type": "object"`. An empty array passes.
+pub fn conform_c08_tools_list(line: str) -> Option<str> {
+    let v: std.json.Value = match parse_line(line) {
+        .Some(v) => v,
+        .None => return .Some("response line is not a JSON object"),
+    }
+    if !response_jsonrpc_ok(v) {
+        return .Some("jsonrpc field is not \"2.0\"")
+    }
+    let result: std.json.Value = try {
+        v.get("result")?
+    } catch {
+        NotFound { .. } => return .Some("response has no result object"),
+    }
+    if result is .Object { .. } {
+        ()
+    } else {
+        return .Some("result is not an object")
+    }
+    let tools: std.json.Value = try {
+        result.get("tools")?
+    } catch {
+        NotFound { .. } => return .Some("result has no tools array"),
+    }
+    if tools is .List { .. } {
+        ()
+    } else {
+        return .Some("tools is not an array")
+    }
+    let names: Vec<str> = Vec.new()
+    for i in 0..tools.len() {
+        let entry: std.json.Value = try {
+            tools.at(i)?
+        } catch {
+            NotFound { .. } => return .Some("tools entry ${i} is missing"),
+        }
+        if entry is .Object { .. } {
+            ()
+        } else {
+            return .Some("tools entry ${i} is not an object")
+        }
+        let name_v: std.json.Value = try {
+            entry.get("name")?
+        } catch {
+            NotFound { .. } => return .Some("tools entry ${i} has no name"),
+        }
+        let name: str = match name_v {
+            .Str { value } => value.clone(),
+            .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => return .Some("tools entry ${i} name is not a string"),
+        }
+        if name.len == 0u64 {
+            return .Some("tools entry ${i} has an empty name")
+        }
+        for seen in names.view_of() {
+            if seen == name {
+                return .Some("duplicate tool name: $name")
+            }
+        }
+        names.push(name.clone())
+        let schema: std.json.Value = try {
+            entry.get("inputSchema")?
+        } catch {
+            NotFound { .. } => return .Some("tool $name has no inputSchema"),
+        }
+        if schema is .Object { .. } {
+            ()
+        } else {
+            return .Some("tool $name inputSchema is not an object")
+        }
+        let type_v: std.json.Value = try {
+            schema.get("type")?
+        } catch {
+            NotFound { .. } => return .Some("tool $name inputSchema has no type"),
+        }
+        match type_v {
+            .Str { value } => {
+                if value != "object" {
+                    return .Some("tool $name inputSchema type is not \"object\"")
+                }
+            },
+            .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => return .Some("tool $name inputSchema type is not a string"),
+        }
+    }
+    .None
+}
+
+/// C09: `initialize` result echoes the requested protocol version and carries object
+/// `capabilities` and `serverInfo`.
+pub fn conform_c09_initialize(line: str, requested: mcp.Version) -> Option<str> {
+    let v: std.json.Value = match parse_line(line) {
+        .Some(v) => v,
+        .None => return .Some("response line is not a JSON object"),
+    }
+    if !response_jsonrpc_ok(v) {
+        return .Some("jsonrpc field is not \"2.0\"")
+    }
+    let result: std.json.Value = try {
+        v.get("result")?
+    } catch {
+        NotFound { .. } => return .Some("response has no result object"),
+    }
+    if result is .Object { .. } {
+        ()
+    } else {
+        return .Some("result is not an object")
+    }
+    let want: str = requested.to_str()
+    let protocol_v: std.json.Value = try {
+        result.get("protocolVersion")?
+    } catch {
+        NotFound { .. } => return .Some("result has no protocolVersion"),
+    }
+    match protocol_v {
+        .Str { value } => {
+            if value != want {
+                return .Some("protocolVersion is \"$value\", expected \"$want\"")
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => return .Some("protocolVersion is not a string"),
+    }
+    let caps_v: std.json.Value = try {
+        result.get("capabilities")?
+    } catch {
+        NotFound { .. } => return .Some("result has no capabilities object"),
+    }
+    if caps_v is .Object { .. } {
+        ()
+    } else {
+        return .Some("capabilities is not an object")
+    }
+    let server_v: std.json.Value = try {
+        result.get("serverInfo")?
+    } catch {
+        NotFound { .. } => return .Some("result has no serverInfo object"),
+    }
+    if server_v is .Object { .. } {
+        ()
+    } else {
+        return .Some("serverInfo is not an object")
+    }
+    .None
+}
+
+priv fn expect_error_code(line: str, want: i64, label: str) -> Option<str> {
+    let v: std.json.Value = match parse_line(line) {
+        .Some(v) => v,
+        .None => return .Some("$label: response line is not a JSON object"),
+    }
+    if !response_jsonrpc_ok(v) {
+        return .Some("$label: jsonrpc field is not \"2.0\"")
+    }
+    match response_error_code(v) {
+        .Some(code) => {
+            if code != want {
+                return .Some("$label: expected error code ${want}, got ${code}")
+            }
+            .None
+        },
+        .None => .Some("$label: expected error code ${want}, got no error object"),
+    }
+}
+
+priv fn expect_success_result(line: str, request_id: i64, label: str) -> Option<str> {
+    let v: std.json.Value = match parse_line(line) {
+        .Some(v) => v,
+        .None => return .Some("$label: response line is not a JSON object"),
+    }
+    if !response_jsonrpc_ok(v) {
+        return .Some("$label: jsonrpc field is not \"2.0\"")
+    }
+    if !response_id_strict(v, request_id) {
+        return .Some("$label: response id does not match request id ${request_id}")
+    }
+    if response_result(v) is .None {
+        return .Some("$label: response has no result object")
+    }
+    .None
+}
+
+/// C03: `id: null` and a batch array are both invalid requests.
+pub fn conform_c03_invalid_request(line: str) -> Option<str> {
+    expect_error_code(line, jsonrpc.ERR_INVALID_REQUEST.to_i64(), "invalid request")
+}
+
+/// C05: non-object `params` for `tools/call` is invalid params.
+pub fn conform_c05_invalid_params(line: str) -> Option<str> {
+    expect_error_code(line, jsonrpc.ERR_INVALID_PARAMS.to_i64(), "invalid params")
+}
+
+/// C06 first phase: invalid UTF-8 is a parse error.
+pub fn conform_c06_bad_utf8(line: str) -> Option<str> {
+    expect_error_code(line, jsonrpc.ERR_PARSE_ERROR.to_i64(), "bad utf8")
+}
+
+/// C06 second phase: a following valid request succeeds.
+pub fn conform_c06_recovery(line: str) -> Option<str> {
+    expect_success_result(line, 4i64, "bad utf8 recovery")
+}
+
+/// C07 first phase: the oversized line is rejected with invalid request.
+pub fn conform_c07_oversized(line: str) -> Option<str> {
+    expect_error_code(line, jsonrpc.ERR_INVALID_REQUEST.to_i64(), "oversized frame")
+}
+
+/// C07 second phase: the server still answers after resync.
+pub fn conform_c07_recovery(line: str) -> Option<str> {
+    expect_success_result(line, 5i64, "oversized frame recovery")
+}
+
+/// C10: `tools/list` before `initialize` is an invalid request, not a success.
+pub fn conform_c10_pre_init_gate(line: str) -> Option<str> {
+    expect_error_code(line, jsonrpc.ERR_INVALID_REQUEST.to_i64(), "pre-init gate")
+}
+
+/// C11 first phase: `ping` after initialization returns an object result with the request id.
+pub fn conform_c11_ping(line: str, request_id: i64) -> Option<str> {
+    expect_success_result(line, request_id, "ping")
+}
+
+/// C11 second phase: a second `initialize` is an invalid request.
+pub fn conform_c11_duplicate_initialize(line: str) -> Option<str> {
+    expect_error_code(line, jsonrpc.ERR_INVALID_REQUEST.to_i64(), "duplicate initialize")
+}
+
+/// C12 first phase: an unknown tool name is invalid params.
+pub fn conform_c12_unknown_tool(line: str) -> Option<str> {
+    expect_error_code(line, jsonrpc.ERR_INVALID_PARAMS.to_i64(), "unknown tool")
+}
+
+/// C12 second phase: `tools/list` still succeeds afterwards.
+pub fn conform_c12_recovery(line: str) -> Option<str> {
+    conform_c08_tools_list(line)
+}
+
+priv fn expect_modern_result_envelope(line: str, request_id: i64, label: str) -> Option<str> {
+    let v: std.json.Value = match parse_line(line) {
+        .Some(v) => v,
+        .None => return .Some("$label: response line is not a JSON object"),
+    }
+    if !response_jsonrpc_ok(v) {
+        return .Some("$label: jsonrpc field is not \"2.0\"")
+    }
+    if !response_id_strict(v, request_id) {
+        return .Some("$label: response id does not match request id ${request_id}")
+    }
+    let result: std.json.Value = match try {
+        Option<std.json.Value>.Some(v.get("result")?)
+    } catch {
+        NotFound { .. } => Option<std.json.Value>.None,
+    } {
+        .Some(r) => r,
+        .None => return .Some("$label: response has no result object"),
+    }
+    if result is .Object { .. } {
+        ()
+    } else {
+        return .Some("$label: result is not an object")
+    }
+    let result_type: std.json.Value = match try {
+        Option<std.json.Value>.Some(result.get("resultType")?)
+    } catch {
+        NotFound { .. } => Option<std.json.Value>.None,
+    } {
+        .Some(r) => r,
+        .None => return .Some("$label: result has no resultType"),
+    }
+    match result_type {
+        .Str { value } => {
+            if value != "complete" {
+                return .Some("$label: resultType is not \"complete\"")
+            }
+        },
+        _ => return .Some("$label: resultType is not a string"),
+    }
+    let meta: std.json.Value = match try {
+        Option<std.json.Value>.Some(result.get("_meta")?)
+    } catch {
+        NotFound { .. } => Option<std.json.Value>.None,
+    } {
+        .Some(m) => m,
+        .None => return .Some("$label: result has no _meta"),
+    }
+    if meta is .Object { .. } {
+        ()
+    } else {
+        return .Some("$label: result _meta is not an object")
+    }
+    let server_info: std.json.Value = match try {
+        Option<std.json.Value>.Some(meta.get("io.modelcontextprotocol/serverInfo")?)
+    } catch {
+        NotFound { .. } => Option<std.json.Value>.None,
+    } {
+        .Some(m) => m,
+        .None => return .Some("$label: _meta has no serverInfo"),
+    }
+    if server_info is .Object { .. } {
+        .None
+    } else {
+        .Some("$label: _meta serverInfo is not an object")
+    }
+}
+
+/// C13 first phase: `server/discover` answers statelessly with a modern result envelope.
+pub fn conform_c13_modern_discover(line: str) -> Option<str> {
+    expect_modern_result_envelope(line, 1i64, "modern discover")
+}
+
+/// C13 second phase: removed methods (`initialize`, `ping`) are method-not-found.
+pub fn conform_c13_removed_method(line: str) -> Option<str> {
+    expect_error_code(line, jsonrpc.ERR_METHOD_NOT_FOUND.to_i64(), "removed method")
+}
+
+/// C14: a non-modern requested version yields the MCP unsupported-version error with
+/// `data.requested` echoed and `data.supported` containing `2026-07-28`.
+pub fn conform_c14_unsupported_version(line: str, requested: str) -> Option<str> {
+    let v: std.json.Value = match parse_line(line) {
+        .Some(v) => v,
+        .None => return .Some("unsupported version: response line is not a JSON object"),
+    }
+    if !response_jsonrpc_ok(v) {
+        return .Some("unsupported version: jsonrpc field is not \"2.0\"")
+    }
+    let want: i64 = mcp.ERROR_UNSUPPORTED_PROTOCOL_VERSION.to_i64()
+    match response_error_code(v) {
+        .Some(code) => {
+            if code != want {
+                return .Some("unsupported version: expected error code ${want}, got ${code}")
+            }
+        },
+        .None => return .Some("unsupported version: expected error code ${want}, got no error object"),
+    }
+    let err_v: std.json.Value = match try {
+        Option<std.json.Value>.Some(v.get("error")?)
+    } catch {
+        NotFound { .. } => Option<std.json.Value>.None,
+    } {
+        .Some(e) => e,
+        .None => return .Some("unsupported version: response has no error object"),
+    }
+    let data: std.json.Value = match try {
+        Option<std.json.Value>.Some(err_v.get("data")?)
+    } catch {
+        NotFound { .. } => Option<std.json.Value>.None,
+    } {
+        .Some(d) => d,
+        .None => return .Some("unsupported version: error has no data object"),
+    }
+    if data is .Object { .. } {
+        ()
+    } else {
+        return .Some("unsupported version: error data is not an object")
+    }
+    let requested_v: std.json.Value = match try {
+        Option<std.json.Value>.Some(data.get("requested")?)
+    } catch {
+        NotFound { .. } => Option<std.json.Value>.None,
+    } {
+        .Some(r) => r,
+        .None => return .Some("unsupported version: data has no requested"),
+    }
+    match requested_v {
+        .Str { value } => {
+            if value != requested {
+                return .Some("unsupported version: data.requested is \"$value\", expected \"$requested\"")
+            }
+        },
+        _ => return .Some("unsupported version: data.requested is not a string"),
+    }
+    let supported: std.json.Value = match try {
+        Option<std.json.Value>.Some(data.get("supported")?)
+    } catch {
+        NotFound { .. } => Option<std.json.Value>.None,
+    } {
+        .Some(sv) => sv,
+        .None => return .Some("unsupported version: data has no supported array"),
+    }
+    if supported is .List { .. } {
+        ()
+    } else {
+        return .Some("unsupported version: data.supported is not an array")
+    }
+    let has_modern: bool = false
+    for i in 0..supported.len() {
+        let entry: std.json.Value = try {
+            supported.at(i)?
+        } catch {
+            NotFound { .. } => std.json.Value.Null,
+        }
+        if entry is .Str { value } {
+            if value == "2026-07-28" {
+                has_modern = true
+            }
+        }
+    }
+    if !has_modern {
+        return .Some("unsupported version: data.supported does not contain \"2026-07-28\"")
+    }
+    .None
+}
+
+/// C15 first phase: missing client capabilities in `_meta` is invalid params.
+pub fn conform_c15_missing_meta(line: str) -> Option<str> {
+    expect_error_code(line, jsonrpc.ERR_INVALID_PARAMS.to_i64(), "missing client capabilities")
+}
+
+/// C15 second phase: a complete modern result carries the cacheable envelope fields.
+pub fn conform_c15_complete(line: str) -> Option<str> {
+    let envelope: Option<str> = expect_modern_result_envelope(line, 2i64, "modern meta validation")
+    if envelope is .Some(_) {
+        return envelope
+    }
+    let v: std.json.Value = match parse_line(line) {
+        .Some(v) => v,
+        .None => return .Some("modern meta validation: response line is not a JSON object"),
+    }
+    let result: std.json.Value = try {
+        v.get("result")?
+    } catch {
+        NotFound { .. } => return .Some("modern meta validation: response has no result object"),
+    }
+    let ttl: std.json.Value = match try {
+        Option<std.json.Value>.Some(result.get("ttlMs")?)
+    } catch {
+        NotFound { .. } => Option<std.json.Value>.None,
+    } {
+        .Some(t) => t,
+        .None => return .Some("modern meta validation: result has no ttlMs"),
+    }
+    if ttl is .Number { .. } {
+        ()
+    } else {
+        return .Some("modern meta validation: ttlMs is not a number")
+    }
+    let scope: std.json.Value = match try {
+        Option<std.json.Value>.Some(result.get("cacheScope")?)
+    } catch {
+        NotFound { .. } => Option<std.json.Value>.None,
+    } {
+        .Some(c) => c,
+        .None => return .Some("modern meta validation: result has no cacheScope"),
+    }
+    match scope {
+        .Str { .. } => .None,
+        _ => .Some("modern meta validation: cacheScope is not a string"),
+    }
+}
+
+/// Harness/configuration error while running conformance checks (spawn or transport failure):
+/// the CLI maps this to exit code 2.
+pub struct ConformRunError {
+    pub message: str
+}
+
+/// The protocol revisions selected by `--protocol` (`all`, or one wire date), in execution
+/// order. An unknown selector answers an empty vector so the caller can fail cleanly.
+pub fn conform_versions(protocol: str) -> Vec<mcp.Version> {
+    let out: Vec<mcp.Version> = Vec.new()
+    if protocol == "all" {
+        out.push(.V2025_06_18)
+        out.push(.V2025_11_25)
+        out.push(.V2026_07_28)
+        return out
+    }
+    match mcp.Version.parse(protocol) {
+        .Some(v) => out.push(v),
+        .None => (),
+    }
+    out
+}
+
+priv enum CheckVerdict {
+    Pass
+    Fail(FailureClass, str)
+}
+
+priv enum ReadLine {
+    Line(str)
+    Timeout
+    Eof
+}
+
+priv fn line_text(ev: WireEvent) -> str {
+    let body: [u8] = json_body(ev.raw.view_of())
+    let owned: Vec<u8> = Vec.new()
+    owned.push_bytes(body)
+    std.bytes.Bytes.from_vec(move owned).into_str_lossy()
+}
+
+priv fn read_response_line(mut t: Transport, timeout_ms: u64) -> ReadLine needs { std.sys.Process } fails { ConformRunError } {
+    let outcome: EventOutcome = try {
+        t.next_event(timeout_ms)?
+    } catch {
+        e => fail ConformRunError { message: io_error_text(e) },
+    }
+    match outcome {
+        .Event(ev) => .Line(line_text(ev)),
+        .Eof => .Eof,
+        .TimedOut => .Timeout,
+    }
+}
+
+priv fn setup_handshake(mut t: Transport, version: mcp.Version, timeout_ms: u64) -> Option<str> needs { std.sys.Process } fails { ConformRunError } {
+    let init_line: str = initialize_request(version, 1i64)
+    let init_bytes: [u8] = init_line
+    let write_err: Option<std.sys.IoError> = try {
+        t.write_client(init_bytes)?
+        Option<std.sys.IoError>.None
+    } catch {
+        e => Option<std.sys.IoError>.Some(e),
+    }
+    match write_err {
+        .Some(e) => return .Some("initialize write failed: ${io_error_text(e)}"),
+        .None => (),
+    }
+    let line: str = match read_response_line(mut t, timeout_ms)? {
+        .Line(text) => text,
+        .Timeout => return .Some("timeout waiting for the initialize response"),
+        .Eof => return .Some("server exited before the initialize response"),
+    }
+    let v: std.json.Value = match parse_response_object(line) {
+        .Some(v) => v,
+        .None => return .Some("initialize response is not a JSON object"),
+    }
+    if !response_jsonrpc_ok(v) {
+        return .Some("initialize response jsonrpc is not \"2.0\"")
+    }
+    if !response_id_strict(v, 1i64) {
+        return .Some("initialize response id does not match 1")
+    }
+    if response_result(v) is .None {
+        return .Some("initialize response has no result")
+    }
+    let note_line: str = initialized_notification()
+    let note_bytes: [u8] = note_line
+    let note_err: Option<std.sys.IoError> = try {
+        t.write_client(note_bytes)?
+        Option<std.sys.IoError>.None
+    } catch {
+        e => Option<std.sys.IoError>.Some(e),
+    }
+    match note_err {
+        .Some(e) => .Some("notifications/initialized write failed: ${io_error_text(e)}"),
+        .None => .None,
+    }
+}
+
+priv enum StepLine {
+    Line(str)
+    Verdict(CheckVerdict)
+}
+
+priv fn send_line_step(mut t: Transport, request: str) -> Option<CheckVerdict> needs { std.sys.Process } fails { ConformRunError } {
+    let bytes: [u8] = request
+    let write_err: Option<std.sys.IoError> = try {
+        t.write_client(bytes)?
+        Option<std.sys.IoError>.None
+    } catch {
+        e => Option<std.sys.IoError>.Some(e),
+    }
+    match write_err {
+        .Some(e) => .Some(.Fail(.UnexpectedExit, "request write failed: ${io_error_text(e)}")),
+        .None => .None,
+    }
+}
+
+priv fn send_bytes_step(mut t: Transport, bytes: [u8]) -> Option<CheckVerdict> needs { std.sys.Process } fails { ConformRunError } {
+    let write_err: Option<std.sys.IoError> = try {
+        t.write_client(bytes)?
+        Option<std.sys.IoError>.None
+    } catch {
+        e => Option<std.sys.IoError>.Some(e),
+    }
+    match write_err {
+        .Some(e) => .Some(.Fail(.UnexpectedExit, "request write failed: ${io_error_text(e)}")),
+        .None => .None,
+    }
+}
+
+priv fn read_step(mut t: Transport, timeout_ms: u64) -> StepLine needs { std.sys.Process } fails { ConformRunError } {
+    match read_response_line(mut t, timeout_ms)? {
+        .Line(text) => .Line(text),
+        .Timeout => .Verdict(.Fail(.Timeout, "no response line before the ${timeout_ms} ms deadline")),
+        .Eof => .Verdict(.Fail(.UnexpectedExit, "server closed stdout before responding")),
+    }
+}
+
+/// Which checks need a completed handshake (`initialize` + `notifications/initialized`)
+/// before their probe request. Parse/UTF-8/oversize/pre-init/initialize probes run against a
+/// fresh, uninitialized child; everything else in the handshake era needs the session.
+priv fn needs_setup(check: Check, version: mcp.Version) -> bool {
+    if version.era() is .Modern {
+        return false
+    }
+    match check.id {
+        "handshake/initialize"
+        | "jsonrpc/parse-error"
+        | "jsonrpc/invalid-request"
+        | "encoding/bad-utf8"
+        | "limits/oversized-frame"
+        | "handshake/pre-init-gate" => false,
+        _ => true,
+    }
+}
+
+priv fn execute_check(
+    check: Check,
+    version: mcp.Version,
+    mut t: Transport,
+    timeout_ms: u64,
+) -> CheckVerdict needs { std.sys.Process } fails { ConformRunError } {
+    if needs_setup(check, version) {
+        match setup_handshake(mut t, version, timeout_ms)? {
+            .Some(msg) => return .Fail(.HarnessError, "session setup failed: $msg"),
+            .None => (),
+        }
+    }
+    let handshake: bool = version.era() is .Handshake
+    match check.id {
+        "framing/single-line-json" => {
+            let request: str = if handshake {
+                tools_list_request(2i64)
+            } else {
+                modern_tools_list_request(2i64)
+            }
+            match send_line_step(mut t, request)? {
+                .Some(v) => return v,
+                .None => (),
+            }
+            let line: str = match read_step(mut t, timeout_ms)? {
+                .Line(text) => text,
+                .Verdict(v) => return v,
+            }
+            let lines: Vec<str> = Vec.new()
+            lines.push(line)
+            match conform_c01_framing(lines.view_of(), 2i64) {
+                .Some(msg) => .Fail(.CheckFailed, msg),
+                .None => .Pass,
+            }
+        },
+        "jsonrpc/parse-error" => {
+            match send_line_step(mut t, malformed_json_line())? {
+                .Some(v) => return v,
+                .None => (),
+            }
+            let line: str = match read_step(mut t, timeout_ms)? {
+                .Line(text) => text,
+                .Verdict(v) => return v,
+            }
+            match conform_c02_parse_error(line) {
+                .Some(msg) => .Fail(.CheckFailed, msg),
+                .None => .Pass,
+            }
+        },
+        "jsonrpc/invalid-request" => {
+            match send_line_step(mut t, invalid_request_id_null())? {
+                .Some(v) => return v,
+                .None => (),
+            }
+            let line: str = match read_step(mut t, timeout_ms)? {
+                .Line(text) => text,
+                .Verdict(v) => return v,
+            }
+            match conform_c03_invalid_request(line) {
+                .Some(msg) => return .Fail(.CheckFailed, msg),
+                .None => (),
+            }
+            match send_line_step(mut t, batch_request())? {
+                .Some(v) => return v,
+                .None => (),
+            }
+            let batch_line: str = match read_step(mut t, timeout_ms)? {
+                .Line(text) => text,
+                .Verdict(v) => return v,
+            }
+            match conform_c03_invalid_request(batch_line) {
+                .Some(msg) => .Fail(.CheckFailed, msg),
+                .None => .Pass,
+            }
+        },
+        "jsonrpc/unknown-method" => {
+            let request: str = if handshake {
+                unknown_method_request(2i64)
+            } else {
+                modern_unknown_method_request(2i64)
+            }
+            match send_line_step(mut t, request)? {
+                .Some(v) => return v,
+                .None => (),
+            }
+            let line: str = match read_step(mut t, timeout_ms)? {
+                .Line(text) => text,
+                .Verdict(v) => return v,
+            }
+            match conform_c04_unknown_method(line, 2i64) {
+                .Some(msg) => .Fail(.CheckFailed, msg),
+                .None => .Pass,
+            }
+        },
+        "jsonrpc/invalid-params" => {
+            let request: str = if handshake {
+                tools_call_non_object_params_request(2i64)
+            } else {
+                modern_tools_call_invalid_params_request(2i64)
+            }
+            match send_line_step(mut t, request)? {
+                .Some(v) => return v,
+                .None => (),
+            }
+            let line: str = match read_step(mut t, timeout_ms)? {
+                .Line(text) => text,
+                .Verdict(v) => return v,
+            }
+            match conform_c05_invalid_params(line) {
+                .Some(msg) => .Fail(.CheckFailed, msg),
+                .None => .Pass,
+            }
+        },
+        "encoding/bad-utf8" => {
+            match send_bytes_step(mut t, bad_utf8_request_line().view_of())? {
+                .Some(v) => return v,
+                .None => (),
+            }
+            let line: str = match read_step(mut t, timeout_ms)? {
+                .Line(text) => text,
+                .Verdict(v) => return v,
+            }
+            match conform_c06_bad_utf8(line) {
+                .Some(msg) => return .Fail(.CheckFailed, msg),
+                .None => (),
+            }
+            let recovery: str = if handshake {
+                ping_request(4i64)
+            } else {
+                modern_tools_list_request(4i64)
+            }
+            match send_line_step(mut t, recovery)? {
+                .Some(v) => return v,
+                .None => (),
+            }
+            let recovery_line: str = match read_step(mut t, timeout_ms)? {
+                .Line(text) => text,
+                .Verdict(v) => return v,
+            }
+            match conform_c06_recovery(recovery_line) {
+                .Some(msg) => .Fail(.CheckFailed, msg),
+                .None => .Pass,
+            }
+        },
+        "limits/oversized-frame" => {
+            match send_line_step(mut t, oversized_request_line())? {
+                .Some(v) => return v,
+                .None => (),
+            }
+            let line: str = match read_step(mut t, timeout_ms)? {
+                .Line(text) => text,
+                .Verdict(v) => return v,
+            }
+            match conform_c07_oversized(line) {
+                .Some(msg) => return .Fail(.CheckFailed, msg),
+                .None => (),
+            }
+            let recovery: str = if handshake {
+                ping_request(5i64)
+            } else {
+                modern_tools_list_request(5i64)
+            }
+            match send_line_step(mut t, recovery)? {
+                .Some(v) => return v,
+                .None => (),
+            }
+            let recovery_line: str = match read_step(mut t, timeout_ms)? {
+                .Line(text) => text,
+                .Verdict(v) => return v,
+            }
+            match conform_c07_recovery(recovery_line) {
+                .Some(msg) => .Fail(.CheckFailed, msg),
+                .None => .Pass,
+            }
+        },
+        "tools/list-shape" => {
+            let request: str = if handshake {
+                tools_list_request(2i64)
+            } else {
+                modern_tools_list_request(2i64)
+            }
+            match send_line_step(mut t, request)? {
+                .Some(v) => return v,
+                .None => (),
+            }
+            let line: str = match read_step(mut t, timeout_ms)? {
+                .Line(text) => text,
+                .Verdict(v) => return v,
+            }
+            match conform_c08_tools_list(line) {
+                .Some(msg) => .Fail(.CheckFailed, msg),
+                .None => .Pass,
+            }
+        },
+        "handshake/initialize" => {
+            match send_line_step(mut t, initialize_request(version, 1i64))? {
+                .Some(v) => return v,
+                .None => (),
+            }
+            let line: str = match read_step(mut t, timeout_ms)? {
+                .Line(text) => text,
+                .Verdict(v) => return v,
+            }
+            match conform_c09_initialize(line, version) {
+                .Some(msg) => .Fail(.CheckFailed, msg),
+                .None => .Pass,
+            }
+        },
+        "handshake/pre-init-gate" => {
+            match send_line_step(mut t, tools_list_request(2i64))? {
+                .Some(v) => return v,
+                .None => (),
+            }
+            let line: str = match read_step(mut t, timeout_ms)? {
+                .Line(text) => text,
+                .Verdict(v) => return v,
+            }
+            match conform_c10_pre_init_gate(line) {
+                .Some(msg) => .Fail(.CheckFailed, msg),
+                .None => .Pass,
+            }
+        },
+        "handshake/ready-and-duplicate" => {
+            match send_line_step(mut t, ping_request(2i64))? {
+                .Some(v) => return v,
+                .None => (),
+            }
+            let ping_line: str = match read_step(mut t, timeout_ms)? {
+                .Line(text) => text,
+                .Verdict(v) => return v,
+            }
+            match conform_c11_ping(ping_line, 2i64) {
+                .Some(msg) => return .Fail(.CheckFailed, msg),
+                .None => (),
+            }
+            match send_line_step(mut t, initialize_request(version, 3i64))? {
+                .Some(v) => return v,
+                .None => (),
+            }
+            let duplicate_line: str = match read_step(mut t, timeout_ms)? {
+                .Line(text) => text,
+                .Verdict(v) => return v,
+            }
+            match conform_c11_duplicate_initialize(duplicate_line) {
+                .Some(msg) => .Fail(.CheckFailed, msg),
+                .None => .Pass,
+            }
+        },
+        "tools/call-unknown" => {
+            let call: str = try {
+                tools_call_request(2i64, "mcpcheck-no-such-tool", .None)?
+            } catch {
+                std.json.Bad { .. } => return .Fail(.HarnessError, "internal error building tools/call request"),
+            }
+            match send_line_step(mut t, call)? {
+                .Some(v) => return v,
+                .None => (),
+            }
+            let line: str = match read_step(mut t, timeout_ms)? {
+                .Line(text) => text,
+                .Verdict(v) => return v,
+            }
+            match conform_c12_unknown_tool(line) {
+                .Some(msg) => return .Fail(.CheckFailed, msg),
+                .None => (),
+            }
+            match send_line_step(mut t, tools_list_request(3i64))? {
+                .Some(v) => return v,
+                .None => (),
+            }
+            let list_line: str = match read_step(mut t, timeout_ms)? {
+                .Line(text) => text,
+                .Verdict(v) => return v,
+            }
+            match conform_c12_recovery(list_line) {
+                .Some(msg) => .Fail(.CheckFailed, msg),
+                .None => .Pass,
+            }
+        },
+        "modern/stateless-discover" => {
+            match send_line_step(mut t, modern_discover_request(1i64))? {
+                .Some(v) => return v,
+                .None => (),
+            }
+            let discover_line: str = match read_step(mut t, timeout_ms)? {
+                .Line(text) => text,
+                .Verdict(v) => return v,
+            }
+            match conform_c13_modern_discover(discover_line) {
+                .Some(msg) => return .Fail(.CheckFailed, msg),
+                .None => (),
+            }
+            match send_line_step(mut t, modern_request(2i64, "initialize"))? {
+                .Some(v) => return v,
+                .None => (),
+            }
+            let init_line: str = match read_step(mut t, timeout_ms)? {
+                .Line(text) => text,
+                .Verdict(v) => return v,
+            }
+            match conform_c13_removed_method(init_line) {
+                .Some(msg) => return .Fail(.CheckFailed, msg),
+                .None => (),
+            }
+            match send_line_step(mut t, modern_request(3i64, "ping"))? {
+                .Some(v) => return v,
+                .None => (),
+            }
+            let ping_line: str = match read_step(mut t, timeout_ms)? {
+                .Line(text) => text,
+                .Verdict(v) => return v,
+            }
+            match conform_c13_removed_method(ping_line) {
+                .Some(msg) => .Fail(.CheckFailed, msg),
+                .None => .Pass,
+            }
+        },
+        "modern/unsupported-version" => {
+            let request: str = modern_request_with_protocol_version(1i64, "tools/list", "2025-11-25")
+            match send_line_step(mut t, request)? {
+                .Some(v) => return v,
+                .None => (),
+            }
+            let line: str = match read_step(mut t, timeout_ms)? {
+                .Line(text) => text,
+                .Verdict(v) => return v,
+            }
+            match conform_c14_unsupported_version(line, "2025-11-25") {
+                .Some(msg) => .Fail(.CheckFailed, msg),
+                .None => .Pass,
+            }
+        },
+        "modern/meta-validation" => {
+            match send_line_step(mut t, modern_request_missing_client_capabilities(1i64, "tools/list"))? {
+                .Some(v) => return v,
+                .None => (),
+            }
+            let missing_line: str = match read_step(mut t, timeout_ms)? {
+                .Line(text) => text,
+                .Verdict(v) => return v,
+            }
+            match conform_c15_missing_meta(missing_line) {
+                .Some(msg) => return .Fail(.CheckFailed, msg),
+                .None => (),
+            }
+            match send_line_step(mut t, modern_tools_list_request(2i64))? {
+                .Some(v) => return v,
+                .None => (),
+            }
+            let complete_line: str = match read_step(mut t, timeout_ms)? {
+                .Line(text) => text,
+                .Verdict(v) => return v,
+            }
+            match conform_c15_complete(complete_line) {
+                .Some(msg) => .Fail(.CheckFailed, msg),
+                .None => .Pass,
+            }
+        },
+        _ => .Fail(.CheckFailed, "unknown check id"),
+    }
+}
+
+priv fn run_check(
+    check: Check,
+    version: mcp.Version,
+    server: ServerInfo,
+    timeout_ms: u64,
+) -> Result needs { std.sys.Process } fails { ConformRunError } {
+    let start_ns: u64 = std.perf.now_ns()
+    let t: Transport = try {
+        Transport.spawn(server.argv.view_of(), server.cwd, mcp.DEFAULT_MAX_MESSAGE_BYTES, DEFAULT_STDERR_CAPTURE_BYTES)?
+    } catch {
+        e => fail ConformRunError { message: io_error_text(e) },
+    }
+    let verdict: CheckVerdict = try {
+        execute_check(check, version, mut t, timeout_ms)?
+    } catch {
+        e => {
+            t.abort()
+            fail e
+        },
+    }
+    t.abort()
+    let end_ns: u64 = std.perf.now_ns()
+    let duration_ms: u64 = (end_ns - start_ns) / 1_000_000u64
+    let protocol: str = version.to_str()
+    match verdict {
+        .Pass => Result.pass("conform", check.id, protocol, duration_ms),
+        .Fail(class, message) => Result.fail("conform", check.id, protocol, duration_ms, class, message, message),
+    }
+}
+
+/// Runs every check applicable to the selected protocol revisions against `server`, one
+/// fresh child per check case, and answers one `Result` per executed case in stable order.
+pub fn run_conform(
+    protocol: str,
+    server: ServerInfo,
+    timeout_ms: u64,
+) -> Vec<Result> needs { std.sys.Process } fails { ConformRunError } {
+    let versions: Vec<mcp.Version> = conform_versions(protocol)
+    if versions.len() == 0u64 {
+        fail ConformRunError { message: "unknown protocol: $protocol" }
+    }
+    let results: Vec<Result> = Vec.new()
+    for v in versions.view_of() {
+        let checks: Vec<Check> = checks_for(v)
+        for c in checks.view_of() {
+            let r: Result = run_check(c, v, server, timeout_ms)?
+            results.push(r)
+        }
+    }
+    results
+}

@@ -1,0 +1,32 @@
+namespace mcpcheck
+
+test "summary counts pass fail skip and duration" {
+    let rs: Vec<Result> = Vec.new()
+    rs.push(Result.pass("replay", "replay", "2025-11-25", 10))
+    rs.push(Result.fail("replay", "replay.drift", "2025-11-25", 5, .FrameMismatch, "mismatch", "details"))
+    rs.push(Result.skip("conform", "C03", "2025-11-25"))
+    let s: Summary = summarize(rs.view_of())
+    assert s.tests == 3
+    assert s.failures == 1
+    assert s.skipped == 1
+    assert s.duration_ms == 15
+    assert exit_code(rs.view_of()) == 1
+}
+
+test "exit code is zero when all pass or skip" {
+    let rs: Vec<Result> = Vec.new()
+    rs.push(Result.pass("conform", "C01", "2025-11-25", 0))
+    rs.push(Result.skip("conform", "C03", "2025-11-25"))
+    assert exit_code(rs.view_of()) == 0
+}
+
+test "config error exit code is two" {
+    assert EXIT_OK == 0
+    assert EXIT_FINDING == 1
+    assert EXIT_HARNESS == 2
+}
+
+test "summary line renders counts" {
+    let s = Summary { tests: 5u64, failures: 2u64, skipped: 1u64, duration_ms: 7u64 }
+    assert summary_line(s) == "tests: 5, failures: 2, skipped: 1\n"
+}

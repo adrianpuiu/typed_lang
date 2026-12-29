@@ -1,0 +1,9 @@
+Workspace {
+    members: [
+        "vendor/jsonrpc",
+        "vendor/mcp",
+        "vendor/mcp/stdio",
+        "apps/mcpcheck",
+        "fixtures/mock_server",
+    ]
+}

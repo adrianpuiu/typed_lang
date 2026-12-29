@@ -1,0 +1,103 @@
+namespace mcpcheck
+
+priv fn bs(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+test "wire captures LF and CRLF exact bytes" {
+    let f = RawFramer.new(1024u64)?
+    let events = f.feed(std.bytes.of_str("{\"a\":1}\n{\"b\":2}\r\n").view_of())
+    assert events.len() == 2
+    assert events[0].raw == bs("{\"a\":1}\n")
+    assert !events[0].overlong
+    assert events[1].raw == bs("{\"b\":2}\r\n")
+    assert !events[1].overlong
+}
+
+test "wire final line without newline at EOF" {
+    let f = RawFramer.new(1024u64)?
+    let events = f.feed(std.bytes.of_str("{\"a\":1}").view_of())
+    assert events.len() == 0
+    let end = f.finish()
+    assert end.len() == 1
+    assert end[0].raw == bs("{\"a\":1}")
+    assert !end[0].overlong
+}
+
+test "wire skips blank and whitespace-only lines" {
+    let f = RawFramer.new(1024u64)?
+    let events = f.feed(std.bytes.of_str("\n\r\n   \t\n{\"a\":1}\n  \n").view_of())
+    assert events.len() == 1
+    assert events[0].raw == bs("{\"a\":1}\n")
+}
+
+test "wire handles split frames and multiple frames per chunk" {
+    let f = RawFramer.new(1024u64)?
+    let a = f.feed(std.bytes.of_str("{\"a\":1}\n{\"b\":").view_of())
+    assert a.len() == 1
+    assert a[0].raw == bs("{\"a\":1}\n")
+    let b = f.feed(std.bytes.of_str("2}\r\n{\"c\":3}\n").view_of())
+    assert b.len() == 2
+    assert b[0].raw == bs("{\"b\":2}\r\n")
+    assert b[1].raw == bs("{\"c\":3}\n")
+}
+
+test "wire flags and discards overlong line until newline" {
+    let f = RawFramer.new(4u64)?
+    let events = f.feed(std.bytes.of_str("12345\nok\n").view_of())
+    assert events.len() == 2
+    assert events[0].overlong
+    assert events[0].raw.len() == 0
+    assert !events[1].overlong
+    assert events[1].raw == bs("ok\n")
+}
+
+test "wire accepts CRLF line exactly at limit and rejects one byte past" {
+    let f = RawFramer.new(4u64)?
+    let ok = f.feed(std.bytes.of_str("abcd\r\n").view_of())
+    assert ok.len() == 1
+    assert !ok[0].overlong
+    assert ok[0].raw == bs("abcd\r\n")
+    let bad = f.feed(std.bytes.of_str("abcde\n").view_of())
+    assert bad.len() == 1
+    assert bad[0].overlong
+}
+
+test "wire reports overlong line at EOF as overlong not regular" {
+    let f = RawFramer.new(2u64)?
+    let none = f.feed(std.bytes.of_str("abcdef").view_of())
+    assert none.len() == 0
+    let end = f.finish()
+    assert end.len() == 1
+    assert end[0].overlong
+}
+
+test "wire preserves invalid utf8 raw bytes" {
+    let f = RawFramer.new(1024u64)?
+    let bad = f.feed([0x7Bu8, 0x22u8, 0xFFu8, 0x22u8, 0x3Au8, 0x31u8, 0x7Du8, 0x0Au8])
+    assert bad.len() == 1
+    assert bad[0].raw.len() == 8
+    assert bad[0].raw[2] == 0xFFu8
+    assert !line_is_valid_json_object(bad[0].raw.view_of())
+}
+
+test "wire classifies valid json objects and other lines" {
+    let valid = bs("{\"jsonrpc\":\"2.0\",\"id\":1}\r\n")
+    assert line_is_valid_json_object(valid.view_of())
+    let arr = bs("[1,2]\n")
+    assert !line_is_valid_json_object(arr.view_of())
+    let garbage = bs("not json\n")
+    assert !line_is_valid_json_object(garbage.view_of())
+    let incomplete = bs("{\"a\":\n")
+    assert !line_is_valid_json_object(incomplete.view_of())
+}
+
+test "wire rejects zero max line limit" {
+    let failed: bool = try {
+        let _ = RawFramer.new(0u64)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert failed
+}

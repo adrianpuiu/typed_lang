@@ -1,0 +1,238 @@
+namespace mcpcheck
+
+/// What one bounded wait for a server frame produced.
+pub enum EventOutcome {
+    Event(WireEvent)
+    Eof
+    TimedOut
+}
+
+/// Maps a reaped child's `std.sys.Exit` onto the bundle's `ExitInfo`.
+pub fn exit_info_of(e: std.sys.Exit) -> ExitInfo {
+    match e {
+        .Code { code } => ExitInfo { kind: .Code, value: code.to_u64() },
+        .Signal { number } => ExitInfo { kind: .Signal, value: number.to_u64() },
+        .Unknown => ExitInfo { kind: .Unknown, value: 0u64 },
+    }
+}
+
+/// Short human text for an `IoError`, used by harness-level diagnostics.
+pub fn io_error_text(e: std.sys.IoError) -> str {
+    let kind_msg: str = e.kind.message()
+    let path: str = e.path.clone()
+    "io error: $kind_msg at $path"
+}
+
+/// Default bound on captured server stderr (bytes kept, not bytes drained).
+pub const DEFAULT_STDERR_CAPTURE_BYTES: u64 = 65_536u64
+
+/// The effectful child transport: owns the linear `IoChild`, frames its stdout into
+/// `WireEvent`s, and drains stderr into a bounded buffer. Every path must end in
+/// `close_exit` or `abort` so the child is always reaped.
+pub struct Transport {
+    priv child: std.sys.IoChild
+    priv framer: RawFramer
+    priv pending: Vec<WireEvent>
+    priv pending_at: u64
+    priv stdout_eof: bool
+    priv stderr: Vec<u8>
+    priv stderr_eof: bool
+    priv stderr_cap: u64
+}
+
+/// Spawns `argv` (non-empty, exact words, no shell) in `cwd` (empty = inherit) with piped
+/// stdio and its own process group, framing stdout lines up to `max_frame_bytes`.
+pub fn Transport.spawn(
+    argv: [str],
+    cwd: str,
+    max_frame_bytes: u64,
+    stderr_cap: u64,
+) -> Transport needs { std.sys.Process } fails { std.sys.IoError } {
+    if argv.len == 0u64 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "empty server argv")
+    }
+    let mut_cmd: std.sys.Command = std.sys.command(argv[0])
+    for i in 1..argv.len {
+        std.sys.arg(mut mut_cmd, argv[i])
+    }
+    if cwd.len > 0u64 {
+        std.sys.in_dir(mut mut_cmd, cwd)
+    }
+    let child: std.sys.IoChild = std.sys.spawn_io(mut_cmd, std.sys.SpawnOptions.piped())?
+    let framer: RawFramer = try {
+        RawFramer.new(max_frame_bytes)?
+    } catch {
+        std.Malformed { .. } => {
+            std.sys.IoChild.abort(move child)
+            fail std.sys.io(std.sys.IoKind.Invalid, "max frame bytes")
+        },
+    }
+    Transport {
+        child,
+        framer,
+        pending: Vec.new(),
+        pending_at: 0u64,
+        stdout_eof: false,
+        stderr: Vec.new(),
+        stderr_eof: false,
+        stderr_cap,
+    }
+}
+
+/// The child's OS process id while running, or `0` once reaped.
+pub fn Transport.pid(t: Transport) -> u32 {
+    std.sys.IoChild.pid(t.child)
+}
+
+/// Sends one recorded client frame verbatim. Broken pipe means the server exited first;
+/// the caller classifies that with the replay machine.
+pub fn Transport.write_client(mut t: Transport, raw: [u8]) needs { std.sys.Process } fails { std.sys.IoError } {
+    t.child.write_all(raw)?
+}
+
+/// Closes the child's stdin write end (client EOF).
+pub fn Transport.close_stdin(mut t: Transport) needs { std.sys.Process } {
+    std.sys.IoChild.close_stdin(mut t.child)
+}
+
+priv fn take_pending(mut t: Transport) -> Option<WireEvent> {
+    if t.pending_at >= t.pending.len() {
+        return .None
+    }
+    let ev: WireEvent = t.pending[t.pending_at]
+    t.pending_at += 1u64
+    .Some(WireEvent { raw: ev.raw.clone(), overlong: ev.overlong })
+}
+
+priv fn drain_stderr(mut t: Transport) needs { std.sys.Process } fails { std.sys.IoError } {
+    if t.stderr_eof {
+        return
+    }
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let n: u64 = try {
+        t.child.read_stderr_within(mut chunk, 0u64)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .TimedOut {
+                return
+            }
+            fail std.sys.io(kind, path)
+        },
+    }
+    if n == 0u64 {
+        t.stderr_eof = true
+        return
+    }
+    let view: [u8] = chunk.view_of()
+    let kept: u64 = t.stderr.len()
+    let room: u64 = if kept >= t.stderr_cap {
+        0u64
+    } else {
+        t.stderr_cap - kept
+    }
+    let take: u64 = std.num.min<u64>(n, room)
+    if take > 0u64 {
+        t.stderr.push_bytes(view[0..take])
+    }
+}
+
+/// Waits up to `timeout_ms` for the next framed server event. Partial lines stay buffered;
+/// at stdout EOF the framer's trailing line (if any) is emitted before `Eof`.
+pub fn Transport.next_event(mut t: Transport, timeout_ms: u64) -> EventOutcome needs { std.sys.Process } fails { std.sys.IoError } {
+    match take_pending(mut t) {
+        .Some(ev) => return .Event(ev),
+        .None => (),
+    }
+    if t.stdout_eof {
+        return .Eof
+    }
+    let start_ns: u64 = std.perf.now_ns()
+    loop {
+        match take_pending(mut t) {
+            .Some(ev) => return .Event(ev),
+            .None => (),
+        }
+        let now_ns: u64 = std.perf.now_ns()
+        let left_ms: u64 = remaining_timeout_ms(start_ns, timeout_ms, now_ns)
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
+        let n: u64 = try {
+            t.child.read_stdout_within(mut chunk, left_ms * 1_000_000u64)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if kind is .TimedOut {
+                    drain_stderr(mut t)?
+                    return .TimedOut
+                }
+                fail std.sys.io(kind, path)
+            },
+        }
+        drain_stderr(mut t)?
+        if n == 0u64 {
+            t.stdout_eof = true
+            let trailing: Vec<WireEvent> = t.framer.finish()
+            for ev in trailing.view_of() {
+                t.pending.push(WireEvent { raw: ev.raw.clone(), overlong: ev.overlong })
+            }
+            match take_pending(mut t) {
+                .Some(ev) => return .Event(ev),
+                .None => return .Eof,
+            }
+        }
+        let events: Vec<WireEvent> = t.framer.feed(chunk.view_of())
+        for ev in events.view_of() {
+            t.pending.push(WireEvent { raw: ev.raw.clone(), overlong: ev.overlong })
+        }
+    }
+}
+
+/// Waits up to `timeout_ms` for the child to exit, keeping stdin open.
+pub fn Transport.wait_exit(mut t: Transport, timeout_ms: u64) -> Option<ExitInfo> needs { std.sys.Process } fails { std.sys.IoError } {
+    let exit: Option<std.sys.Exit> = try {
+        t.child.wait_within(timeout_ms * 1_000_000u64)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .TimedOut {
+                return .None
+            }
+            fail std.sys.io(kind, path)
+        },
+    }
+    match exit {
+        .Some(e) => .Some(exit_info_of(e)),
+        .None => .None,
+    }
+}
+
+/// Consumes the transport: closes stdin, drains, reaps, and answers the exit status.
+pub fn Transport.close_exit(move t: Transport) -> ExitInfo needs { std.sys.Process } fails { std.sys.IoError } {
+    let exit: std.sys.Exit = std.sys.IoChild.close_exit(move t.child)?
+    exit_info_of(exit)
+}
+
+/// Consumes the transport by killing the child's process group and reaping it.
+pub fn Transport.abort(move t: Transport) needs { std.sys.Process } {
+    std.sys.IoChild.abort(move t.child)
+}
+
+/// Bounded lossy text of the captured stderr tail (at most `max_bytes` raw bytes).
+pub fn Transport.stderr_tail(mut t: Transport, max_bytes: u64) -> str {
+    let raw: [u8] = t.stderr.view_of()
+    let start: u64 = if raw.len > max_bytes {
+        raw.len - max_bytes
+    } else {
+        0u64
+    }
+    let tail: Vec<u8> = Vec.new()
+    if raw.len > start {
+        tail.push_bytes(raw[start..raw.len])
+    }
+    let text: str = std.bytes.Bytes.from_vec(move tail).into_str_lossy()
+    truncate_utf8(text, DEFAULT_DETAIL_BYTES)
+}
+
+/// An owned copy of the captured stderr bytes (already capped at the transport's limit).
+pub fn Transport.stderr_bytes(mut t: Transport) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes(t.stderr.view_of())
+    out
+}

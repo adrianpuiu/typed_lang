@@ -1,0 +1,11 @@
+Package {
+    name: "mcpcheck"
+    version: "0.1.0"
+    src: "."
+    entry: "mcpcheck.main"
+    deps: [
+        Dep { name: "mcp" },
+        Dep { name: "jsonrpc" },
+    ]
+    caps: [.Fs, .Process, .Stdio, .Env, .Clock]
+}

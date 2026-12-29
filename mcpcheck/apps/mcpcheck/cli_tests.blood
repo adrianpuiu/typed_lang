@@ -1,0 +1,154 @@
+namespace mcpcheck
+
+test "cli splits argv at the first literal double dash" {
+    let s = split_argv(["wrap", "--out", "b", "--", "node", "--help", "--", "x"])
+    assert s.opts == ["wrap", "--out", "b"]
+    assert s.server == ["node", "--help", "--", "x"]
+    assert s.server.len() == 4u64
+
+    let none = split_argv(["replay", "--bundle", "b"])
+    assert none.opts == ["replay", "--bundle", "b"]
+    assert none.server.len() == 0u64
+
+    let only = split_argv(["--", "server"])
+    assert only.opts.len() == 0u64
+    assert only.server == ["server"]
+}
+
+test "cli wrap defaults and overrides" {
+    match parse_command(["wrap"])? {
+        .Wrap { out, timeout_ms, max_frame_bytes } => {
+            assert out == "mcpcheck-bundle"
+            assert timeout_ms == 5000u64
+            assert max_frame_bytes == 4194304u64
+        },
+        _ => assert false,
+    }
+    match parse_command(["wrap", "--out", "/tmp/b", "--timeout-ms", "250", "--max-frame-bytes", "1024"])? {
+        .Wrap { out, timeout_ms, max_frame_bytes } => {
+            assert out == "/tmp/b"
+            assert timeout_ms == 250u64
+            assert max_frame_bytes == 1024u64
+        },
+        _ => assert false,
+    }
+}
+
+test "cli replay defaults and overrides" {
+    match parse_command(["replay"])? {
+        .Replay { bundle, junit, sarif, ci, timeout_ms, max_bundle_bytes } => {
+            assert bundle == "mcpcheck-bundle"
+            assert junit is .None
+            assert sarif is .None
+            assert !ci
+            assert timeout_ms == 5000u64
+            assert max_bundle_bytes == 67108864u64
+        },
+        _ => assert false,
+    }
+    match parse_command(["replay", "--bundle", "/tmp/b", "--junit", "r.xml", "--sarif", "r.sarif", "--ci", "--timeout-ms", "100", "--max-bundle-bytes", "4096"])? {
+        .Replay { bundle, junit, sarif, ci, timeout_ms, max_bundle_bytes } => {
+            assert bundle == "/tmp/b"
+            assert junit == .Some("r.xml")
+            assert sarif == .Some("r.sarif")
+            assert ci
+            assert timeout_ms == 100u64
+            assert max_bundle_bytes == 4096u64
+        },
+        _ => assert false,
+    }
+}
+
+test "cli conform defaults and overrides" {
+    match parse_command(["conform"])? {
+        .Conform { protocol, junit, sarif, timeout_ms } => {
+            assert protocol == "all"
+            assert junit is .None
+            assert sarif is .None
+            assert timeout_ms == 5000u64
+        },
+        _ => assert false,
+    }
+    match parse_command(["conform", "--protocol", "2025-11-25", "--junit", "c.xml", "--sarif", "c.sarif", "--timeout-ms", "750"])? {
+        .Conform { protocol, junit, sarif, timeout_ms } => {
+            assert protocol == "2025-11-25"
+            assert junit == .Some("c.xml")
+            assert sarif == .Some("c.sarif")
+            assert timeout_ms == 750u64
+        },
+        _ => assert false,
+    }
+}
+
+test "cli rejects unknown subcommands and flags" {
+    let bad_sub: bool = try {
+        let _ = parse_command(["bogus"])?
+        false
+    } catch {
+        cli.Usage { .. } => true,
+    }
+    assert bad_sub
+    let bad_flag: bool = try {
+        let _ = parse_command(["replay", "--nope"])?
+        false
+    } catch {
+        cli.Usage { .. } => true,
+    }
+    assert bad_flag
+}
+
+test "cli version and help answer usage with code zero" {
+    let version: Option<cli.Usage> = try {
+        let _ = parse_command(["--version"])?
+        Option<cli.Usage>.None
+    } catch {
+        u => Option<cli.Usage>.Some(u),
+    }
+    match version {
+        .Some(u) => assert u.code == 0u8,
+        .None => assert false,
+    }
+    let help: Option<cli.Usage> = try {
+        let _ = parse_command(["--help"])?
+        Option<cli.Usage>.None
+    } catch {
+        u => Option<cli.Usage>.Some(u),
+    }
+    match help {
+        .Some(u) => assert u.code == 0u8,
+        .None => assert false,
+    }
+}
+
+test "cli fuzz defaults and overrides" {
+    match parse_command(["fuzz"])? {
+        .Fuzz { seed, cases, time_box_ms, max_calls, protocol, replay, shrink_steps, junit, sarif, timeout_ms } => {
+            assert seed == 1u64
+            assert cases == 25u64
+            assert time_box_ms == 0u64
+            assert max_calls == 4u64
+            assert protocol == "2025-11-25"
+            assert replay is .None
+            assert shrink_steps == 256u64
+            assert junit is .None
+            assert sarif is .None
+            assert timeout_ms == 5000u64
+        },
+        _ => assert false,
+    }
+    match parse_command(["fuzz", "--seed", "7", "--cases", "3", "--time-box-ms", "250", "--max-calls", "2", "--protocol", "2025-06-18", "--replay", "bt1_6_fuzz_7", "--shrink-steps", "16", "--junit", "f.xml", "--sarif", "f.sarif", "--timeout-ms", "300"])? {
+        .Fuzz { seed, cases, time_box_ms, max_calls, protocol, replay, shrink_steps, junit, sarif, timeout_ms } => {
+            assert seed == 7u64
+            assert cases == 3u64
+            assert time_box_ms == 250u64
+            assert max_calls == 2u64
+            assert protocol == "2025-06-18"
+            assert replay == .Some("bt1_6_fuzz_7")
+            assert shrink_steps == 16u64
+            assert junit == .Some("f.xml")
+            assert sarif == .Some("f.sarif")
+            assert timeout_ms == 300u64
+        },
+        _ => assert false,
+    }
+}

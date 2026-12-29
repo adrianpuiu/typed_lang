@@ -1,0 +1,159 @@
+namespace mcpcheck
+
+/// Writes `message` to stderr as a harness diagnostic and answers the harness exit code.
+priv fn harness_exit(message: str) -> u8 needs { std.sys.Stdio } {
+    let line: str = "mcpcheck: $message\n"
+    let bytes: [u8] = line
+    let _ = try {
+        std.sys.Stdio.write_err_bytes(bytes)?
+        ()
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+    EXIT_HARNESS
+}
+
+priv fn write_junit(path: str, results: [Result]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let xml: str = junit_xml(results)
+    let bytes: [u8] = xml
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+priv fn write_sarif(path: str, results: [Result]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text: str = sarif_report(results, TOOL_VERSION)
+    let bytes: [u8] = text
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+/// Prints the run summary to stdout and each failure (message plus details) to stderr.
+priv fn print_report(results: [Result]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let s: Summary = summarize(results)
+    let line: str = "mcpcheck ${summary_line(s)}"
+    let line_bytes: [u8] = line
+    std.sys.Stdio.write_out(line_bytes)?
+    for r in results {
+        if r.status is .Fail {
+            let head: str = "FAIL ${r.suite}.${r.id} (${r.protocol_version}): ${r.message}\n"
+            let head_bytes: [u8] = head
+            std.sys.Stdio.write_err_bytes(head_bytes)?
+            if r.details.len > 0u64 {
+                let details: str = if r.details.ends_with("\n") {
+                    r.details.clone()
+                } else {
+                    "${r.details}\n"
+                }
+                let detail_bytes: [u8] = details
+                std.sys.Stdio.write_err_bytes(detail_bytes)?
+            }
+        }
+    }
+}
+
+priv fn finish(results: Vec<Result>, junit: Option<str>, sarif: Option<str>, ci: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match junit {
+        .Some(path) => {
+            let wrote: bool = try {
+                write_junit(path, results.view_of())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !wrote {
+                return harness_exit("cannot write JUnit report: $path")
+            }
+        },
+        .None => (),
+    }
+    match sarif {
+        .Some(path) => {
+            let wrote: bool = try {
+                write_sarif(path, results.view_of())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !wrote {
+                return harness_exit("cannot write SARIF report: $path")
+            }
+        },
+        .None => (),
+    }
+    if !ci {
+        let printed: bool = try {
+            print_report(results.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !printed {
+            return harness_exit("cannot write the report to stdout")
+        }
+    }
+    exit_code(results.view_of())
+}
+
+/// The program entry: splits argv at the first `--`, dispatches the subcommand, writes
+/// reports, and maps the outcome to exit codes 0 (pass), 1 (findings), and 2 (harness).
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let args: Vec<str> = std.os.args()
+    let split: SplitArgs = split_argv(args.view_of())
+    let command: Command = try {
+        parse_command(split.opts.clone())?
+    } catch {
+        u => return cli.report(u),
+    }
+    if split.server.len() == 0u64 {
+        return harness_exit("missing server command after --")
+    }
+    let server: ServerInfo = ServerInfo {
+        argv: split.server.clone(),
+        cwd: "",
+        protocol_version: .None,
+    }
+    match command {
+        .Wrap { out, timeout_ms, max_frame_bytes } => {
+            let outcome: WrapOutcome = try {
+                run_wrap(server, out, max_frame_bytes, timeout_ms)?
+            } catch {
+                WrapError { message } => return harness_exit(message),
+            }
+            if outcome.incomplete && outcome.exit.kind is .NotReaped {
+                return harness_exit("server did not exit within the shutdown deadline; bundle marked incomplete")
+            }
+            EXIT_OK
+        },
+        .Replay { bundle, junit, sarif, ci, timeout_ms, max_bundle_bytes } => {
+            let result: Result = try {
+                run_replay(bundle, server, timeout_ms, max_bundle_bytes)?
+            } catch {
+                ReplayRunError { message } => return harness_exit(message),
+            }
+            let results: Vec<Result> = Vec.new()
+            results.push(result)
+            finish(results, junit, sarif, ci)
+        },
+        .Conform { protocol, junit, sarif, timeout_ms } => {
+            let results: Vec<Result> = try {
+                run_conform(protocol, server, timeout_ms)?
+            } catch {
+                ConformRunError { message } => return harness_exit(message),
+            }
+            finish(results, junit, sarif, false)
+        },
+        .Fuzz { seed, cases, time_box_ms, max_calls, protocol, replay, shrink_steps, junit, sarif, timeout_ms } => {
+            let version_opt: Option<mcp.Version> = mcp.Version.parse(protocol)
+            let version: mcp.Version = match version_opt {
+                .Some(v) => v,
+                .None => return harness_exit("unknown protocol: $protocol"),
+            }
+            let result: Result = try {
+                run_fuzz(seed, cases, time_box_ms, max_calls, version, server, timeout_ms, shrink_steps, replay)?
+            } catch {
+                FuzzRunError { message } => return harness_exit(message),
+            }
+            let results: Vec<Result> = Vec.new()
+            results.push(result)
+            finish(results, junit, sarif, false)
+        },
+    }
+}

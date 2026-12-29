@@ -1,0 +1,408 @@
+namespace mcpcheck
+
+pub struct BundleError {
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum FrameDir {
+    C2S
+    S2C
+}
+
+pub fn FrameDir.to_str(d: FrameDir) -> str {
+    match d {
+        .C2S => "c2s",
+        .S2C => "s2c",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExitKind {
+    Code
+    Signal
+    Unknown
+    NotReaped
+}
+
+pub fn ExitKind.to_str(k: ExitKind) -> str {
+    match k {
+        .Code => "code",
+        .Signal => "signal",
+        .Unknown => "unknown",
+        .NotReaped => "not_reaped",
+    }
+}
+
+pub fn ExitKind.parse(raw: str) -> Option<ExitKind> {
+    if raw == "code" { return .Some(.Code) }
+    if raw == "signal" { return .Some(.Signal) }
+    if raw == "unknown" { return .Some(.Unknown) }
+    if raw == "not_reaped" { return .Some(.NotReaped) }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct ExitInfo {
+    pub kind: ExitKind
+    pub value: u64
+}
+
+pub struct ServerInfo {
+    pub argv: Vec<str>
+    pub cwd: str
+    pub protocol_version: Option<str>
+}
+
+pub struct Manifest {
+    pub format: u64
+    pub tool: str
+    pub tool_version: str
+    pub created_unix: u64
+    pub server: ServerInfo
+    pub frame_count: u64
+    pub transcript_sha256: str
+    pub stderr_bytes: u64
+    pub exit: ExitInfo
+    pub incomplete: bool
+}
+
+pub struct BundleFrame {
+    pub seq: u64
+    pub dir: FrameDir
+    pub offset_ns: u64
+    pub raw: Vec<u8>
+    pub overlong: bool
+}
+
+pub struct Bundle {
+    pub manifest: Manifest
+    pub frames: Vec<BundleFrame>
+    pub stderr: Vec<u8>
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(bytes)
+    let digest: [u8; 32] = h.finish()
+    std.enc.hex_32(digest)
+}
+
+pub fn encode_manifest(m: Manifest) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("format", m.format)
+    w.field_str("tool", m.tool)
+    w.field_str("tool_version", m.tool_version)
+    w.field_u64("created_unix", m.created_unix)
+    w.key("server")
+    w.begin_object()
+    w.key("argv")
+    w.begin_array()
+    for a in m.server.argv {
+        w.str(a)
+    }
+    w.end_array()
+    w.field_str("cwd", m.server.cwd)
+    w.key("protocol_version")
+    match m.server.protocol_version {
+        .Some(v) => w.str(v),
+        .None => w.null(),
+    }
+    w.end_object()
+    w.field_u64("frame_count", m.frame_count)
+    w.field_str("transcript_sha256", m.transcript_sha256)
+    w.field_u64("stderr_bytes", m.stderr_bytes)
+    w.key("exit")
+    w.begin_object()
+    w.field_str("kind", m.exit.kind.to_str())
+    w.field_u64("value", m.exit.value)
+    w.end_object()
+    w.field_bool("incomplete", m.incomplete)
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_frame_line(f: BundleFrame) -> str {
+    let b64: str = std.enc.base64_str(f.raw.view_of(), .Standard)
+    let sha: str = sha256_hex(f.raw.view_of())
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("seq", f.seq)
+    w.field_str("dir", f.dir.to_str())
+    w.field_u64("offset_ns", f.offset_ns)
+    w.field_str("bytes_b64", b64)
+    w.field_bool("overlong", f.overlong)
+    w.field_str("sha256", sha)
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_frames_jsonl(frames: [BundleFrame]) -> str {
+    let out: str = ""
+    for f in frames {
+        out.push(encode_frame_line(f))
+        out.push("\n")
+    }
+    out
+}
+
+pub fn build_manifest(
+    server: ServerInfo,
+    created_unix: u64,
+    exit: ExitInfo,
+    incomplete: bool,
+    frames: [BundleFrame],
+    stderr_len: u64,
+) -> Manifest {
+    let jsonl: str = encode_frames_jsonl(frames)
+    let bytes: [u8] = jsonl
+    Manifest {
+        format: 1u64,
+        tool: "mcpcheck",
+        tool_version: "0.1.0",
+        created_unix,
+        server: server.clone(),
+        frame_count: frames.len,
+        transcript_sha256: sha256_hex(bytes),
+        stderr_bytes: stderr_len,
+        exit,
+        incomplete,
+    }
+}
+
+priv fn parse_value(text: str) -> std.json.Value fails { BundleError } {
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail BundleError { message: "invalid JSON in bundle" },
+    }
+}
+
+priv fn req_value(v: std.json.Value, key: str) -> std.json.Value fails { BundleError } {
+    try {
+        v.get(key)?
+    } catch {
+        NotFound { .. } => fail BundleError { message: "missing bundle field: $key" },
+    }
+}
+
+priv fn req_str(v: std.json.Value, key: str) -> str fails { BundleError } {
+    match req_value(v, key)? {
+        .Str { value } => value,
+        .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => fail BundleError { message: "field is not a string: $key" },
+    }
+}
+
+priv fn req_u64(v: std.json.Value, key: str) -> u64 fails { BundleError } {
+    match req_value(v, key)?.as_u64() {
+        .Some(n) => n,
+        .None => fail BundleError { message: "field is not an unsigned integer: $key" },
+    }
+}
+
+priv fn req_bool(v: std.json.Value, key: str) -> bool fails { BundleError } {
+    match req_value(v, key)?.as_bool() {
+        .Some(b) => b,
+        .None => fail BundleError { message: "field is not a boolean: $key" },
+    }
+}
+
+pub fn decode_manifest(text: str) -> Manifest fails { BundleError } {
+    let v = parse_value(text)?
+    let format = req_u64(v, "format")?
+    let tool = req_str(v, "tool")?
+    let tool_version = req_str(v, "tool_version")?
+    let created_unix = req_u64(v, "created_unix")?
+    let srv = req_value(v, "server")?
+    let argv_v = req_value(srv, "argv")?
+    let argv: Vec<str> = Vec.new()
+    match argv_v {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item: std.json.Value = items.get(i)
+                match item {
+                    .Str { value } => argv.push(value.clone()),
+                    .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => fail BundleError { message: "argv must contain strings" },
+                }
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => fail BundleError { message: "argv must be an array" },
+    }
+    let cwd = req_str(srv, "cwd")?
+    let protocol_version: Option<str> = match req_value(srv, "protocol_version")? {
+        .Null => .None,
+        .Str { value } => .Some(value),
+        .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => fail BundleError { message: "protocol_version must be string or null" },
+    }
+    let frame_count = req_u64(v, "frame_count")?
+    let transcript_sha256 = req_str(v, "transcript_sha256")?
+    let stderr_bytes = req_u64(v, "stderr_bytes")?
+    let ex = req_value(v, "exit")?
+    let kind_raw = req_str(ex, "kind")?
+    let kind: ExitKind = match ExitKind.parse(kind_raw) {
+        .Some(k) => k,
+        .None => fail BundleError { message: "invalid exit kind" },
+    }
+    let exit_value = req_u64(ex, "value")?
+    let incomplete = req_bool(v, "incomplete")?
+    Manifest {
+        format,
+        tool,
+        tool_version,
+        created_unix,
+        server: ServerInfo { argv, cwd, protocol_version },
+        frame_count,
+        transcript_sha256,
+        stderr_bytes,
+        exit: ExitInfo { kind, value: exit_value },
+        incomplete,
+    }
+}
+
+priv fn decode_b64(text: str) -> Vec<u8> fails { BundleError } {
+    let bytes: [u8] = text
+    try {
+        std.enc.base64_decode_vec(bytes, .Standard)?
+    } catch {
+        std.Malformed { .. } => fail BundleError { message: "invalid base64 in frame" },
+    }
+}
+
+pub fn decode_frames_jsonl(text: str) -> Vec<BundleFrame> fails { BundleError } {
+    let lines = std.text.lines(text)
+    let frames: Vec<BundleFrame> = Vec.new()
+    let expected_seq: u64 = 0u64
+    for line in lines {
+        if line.len == 0u64 {
+            fail BundleError { message: "blank line in frames.jsonl" }
+        }
+        let v = parse_value(line)?
+        let seq = req_u64(v, "seq")?
+        if seq != expected_seq {
+            fail BundleError { message: "non-monotonic sequence in frames.jsonl" }
+        }
+        let dir_raw = req_str(v, "dir")?
+        let dir: FrameDir = if dir_raw == "c2s" {
+            .C2S
+        } else if dir_raw == "s2c" {
+            .S2C
+        } else {
+            fail BundleError { message: "invalid frame direction" }
+        }
+        let offset_ns = req_u64(v, "offset_ns")?
+        let b64 = req_str(v, "bytes_b64")?
+        let raw = decode_b64(b64)?
+        let sha = req_str(v, "sha256")?
+        if sha != sha256_hex(raw.view_of()) {
+            fail BundleError { message: "frame sha256 mismatch" }
+        }
+        let overlong = req_bool(v, "overlong")?
+        frames.push(BundleFrame { seq, dir, offset_ns, raw, overlong })
+        expected_seq += 1u64
+    }
+    frames
+}
+
+pub fn validate_manifest(m: Manifest) -> () fails { BundleError } {
+    if m.format != 1u64 {
+        fail BundleError { message: "unsupported bundle format: ${m.format}" }
+    }
+    if m.tool != "mcpcheck" {
+        fail BundleError { message: "bundle tool must be mcpcheck" }
+    }
+    if m.transcript_sha256.len != 64u64 {
+        fail BundleError { message: "transcript_sha256 must be 64 hex characters" }
+    }
+}
+
+pub fn write_bundle_with_manifest(
+    dir: str,
+    manifest: Manifest,
+    frames: [BundleFrame],
+    stderr: [u8],
+) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let jsonl: str = encode_frames_jsonl(frames)
+    let frames_bytes: [u8] = jsonl
+    std.sys.Fs.write_atomic("$dir/frames.jsonl", frames_bytes)?
+    std.sys.Fs.write_atomic("$dir/stderr.bin", stderr)?
+    let man_text: str = encode_manifest(manifest)
+    let man_bytes: [u8] = man_text
+    std.sys.Fs.write_atomic("$dir/manifest.json", man_bytes)?
+}
+
+pub fn write_bundle(
+    dir: str,
+    server: ServerInfo,
+    created_unix: u64,
+    exit: ExitInfo,
+    incomplete: bool,
+    frames: [BundleFrame],
+    stderr: [u8],
+) -> Manifest needs { std.sys.Fs } fails { std.sys.IoError } {
+    let manifest = build_manifest(server, created_unix, exit, incomplete, frames, stderr.len)
+    write_bundle_with_manifest(dir, manifest, frames, stderr)?
+    manifest
+}
+
+priv fn read_bounded(path: str, max_bytes: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { BundleError } {
+    try {
+        std.sys.Fs.read_regular_bounded(path, max_bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail BundleError { message: "cannot read bundle file: $path" },
+    }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } fails { BundleError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => fail BundleError { message: "cannot inspect bundle file: $path" },
+    }
+}
+
+pub fn load_bundle(dir: str, max_bundle_bytes: u64) -> Bundle needs { std.sys.Fs } fails { BundleError } {
+    let manifest_path = "$dir/manifest.json"
+    if !path_exists(manifest_path)? {
+        fail BundleError { message: "missing manifest.json" }
+    }
+    let manifest_bytes = read_bounded(manifest_path, max_bundle_bytes)?
+    let manifest_text = manifest_bytes.into_str_lossy()
+    let manifest = decode_manifest(manifest_text)?
+    validate_manifest(manifest)?
+    if !path_exists("$dir/frames.jsonl")? {
+        fail BundleError { message: "missing frames.jsonl" }
+    }
+    let frames_bytes_obj = read_bounded("$dir/frames.jsonl", max_bundle_bytes)?
+    let frames_raw_len: u64 = frames_bytes_obj.len()
+    let frames_hash: str = {
+        let raw_view: [u8] = frames_bytes_obj.view_of()
+        sha256_hex(raw_view)
+    }
+    if frames_hash != manifest.transcript_sha256 {
+        fail BundleError { message: "transcript sha256 mismatch" }
+    }
+    let frames_text = frames_bytes_obj.into_str_lossy()
+    let frames = decode_frames_jsonl(frames_text)?
+    if frames.len() != manifest.frame_count {
+        fail BundleError { message: "frame_count mismatch" }
+    }
+    let stderr_path = "$dir/stderr.bin"
+    let stderr: Vec<u8> = Vec.new()
+    let stderr_present = path_exists(stderr_path)?
+    if stderr_present {
+        let sb = read_bounded(stderr_path, max_bundle_bytes)?
+        stderr.push_bytes(sb.view_of())
+    } else if manifest.stderr_bytes != 0u64 {
+        fail BundleError { message: "missing stderr.bin" }
+    }
+    if stderr.len() != manifest.stderr_bytes {
+        fail BundleError { message: "stderr_bytes mismatch" }
+    }
+    let total: u64 = manifest_text.len + frames_raw_len + stderr.len()
+    if total > max_bundle_bytes {
+        fail BundleError { message: "bundle exceeds maximum byte size" }
+    }
+    Bundle { manifest, frames, stderr }
+}

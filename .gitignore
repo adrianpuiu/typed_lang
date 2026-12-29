@@ -1,0 +1,24 @@
+# Build outputs and toolchain caches
+build/
+mcpcheck/build/
+blood-out/
+mcpcheck/blood-out/
+*.o
+*.ll
+*.ll/
+*.prof*
+*.blood-cache/
+.blood/
+BLOOD_CACHE_DIR/
+
+# Test/temp artifacts
+*.log
+*.tmp
+/tmp/
+.DS_Store
+__pycache__/
+*.pyc
+
+# Editor files
+.idea/
+.vscode/
