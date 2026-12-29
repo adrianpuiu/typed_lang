@@ -16,6 +16,7 @@ junit="${INPUT_JUNIT:-}"
 sarif="${INPUT_SARIF:-}"
 mcpcheck_bin="${INPUT_MCPCHECK_BIN:-}"
 blood_version="${INPUT_BLOOD_VERSION:-0.0.25}"
+fail_on_finding="${INPUT_FAIL_ON_FINDING:-true}"
 
 [[ -n "$command" ]] || die "command input is required"
 [[ -n "$server" ]] || die "server input is required"
@@ -100,4 +101,13 @@ if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
     echo "sarif=$sarif"
   } >> "$GITHUB_OUTPUT"
 fi
+case "$fail_on_finding" in
+  true) ;;
+  false)
+    if [[ "$code" -eq 1 ]]; then
+      exit 0
+    fi
+    ;;
+  *) die "fail-on-finding must be true or false, got: $fail_on_finding" ;;
+esac
 exit "$code"

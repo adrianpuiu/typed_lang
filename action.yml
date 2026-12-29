@@ -38,6 +38,10 @@ inputs:
     description: 'Artifact name prefix for uploaded JUnit and SARIF reports'
     required: false
     default: 'mcpcheck-reports'
+  fail-on-finding:
+    description: 'Fail the step when mcpcheck exits 1 (findings); set false to succeed while still exposing exit-code output'
+    required: false
+    default: 'true'
 outputs:
   exit-code:
     description: 'mcpcheck exit code (0 pass, 1 finding, 2 harness)'
@@ -63,11 +67,12 @@ runs:
         INPUT_SARIF: ${{ inputs.sarif }}
         INPUT_MCPCHECK_BIN: ${{ inputs.mcpcheck-bin }}
         INPUT_BLOOD_VERSION: ${{ inputs.blood-version }}
+        INPUT_FAIL_ON_FINDING: ${{ inputs.fail-on-finding }}
       run: bash "${{ github.action_path }}/mcpcheck/scripts/action-run.sh"
 
     - name: Upload JUnit report
       if: always() && inputs.junit != ''
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: ${{ inputs.artifact-name }}-junit
         path: ${{ inputs.junit }}
@@ -75,7 +80,7 @@ runs:
 
     - name: Upload SARIF report
       if: always() && inputs.sarif != ''
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: ${{ inputs.artifact-name }}-sarif
         path: ${{ inputs.sarif }}

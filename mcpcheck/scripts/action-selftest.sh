@@ -54,6 +54,22 @@ grep -q 'failures="1"' "$tmp/fuzz.xml" || { echo "action-selftest: expected fuzz
 grep -q '"ruleId":"fuzz/crash"' "$tmp/fuzz.sarif" || { echo "action-selftest: expected fuzz/crash in SARIF" >&2; exit 1; }
 grep -q '^exit-code=1$' "$out_file" || { echo "action-selftest: output exit-code=1 missing" >&2; exit 1; }
 
+# 2b. fail-on-finding=false succeeds while still reporting exit-code=1.
+set +e
+GITHUB_OUTPUT="$out_file" \
+INPUT_COMMAND=fuzz \
+INPUT_SERVER="$mock crash-on-schema-edge" \
+INPUT_ARGS="--seed 7 --cases 10 --shrink-steps 64 --timeout-ms 2000" \
+INPUT_FAIL_ON_FINDING=false \
+INPUT_JUNIT="$tmp/fuzz-soft.xml" \
+INPUT_SARIF="$tmp/fuzz-soft.sarif" \
+INPUT_MCPCHECK_BIN="$mcpcheck" \
+  bash "$helper" >"$tmp/fuzz-soft.log" 2>&1
+rc=$?
+set -e
+[[ $rc -eq 0 ]] || { echo "action-selftest: soft fuzz expected 0, got $rc" >&2; cat "$tmp/fuzz-soft.log" >&2; exit 1; }
+grep -q '^exit-code=1$' "$out_file" || { echo "action-selftest: soft output exit-code=1 missing" >&2; exit 1; }
+
 # 3. Missing inputs fail as harness/config with exit 2.
 set +e
 INPUT_COMMAND=bogus INPUT_SERVER="$mock ok" INPUT_MCPCHECK_BIN="$mcpcheck" \

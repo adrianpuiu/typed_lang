@@ -21,7 +21,7 @@ jobs:
       run:
         working-directory: mcpcheck
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Clang
         run: sudo apt-get update && sudo apt-get install -y clang
@@ -66,12 +66,12 @@ jobs:
 
   macos-smoke:
     name: macOS arm64 (smoke)
-    runs-on: macos-14
+    runs-on: macos-15
     defaults:
       run:
         working-directory: mcpcheck
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # macOS runners ship Clang via the Xcode command line tools; only verify it.
       - name: Show toolchain

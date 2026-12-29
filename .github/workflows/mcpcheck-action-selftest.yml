@@ -22,7 +22,7 @@ jobs:
   action-selftest:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Clang
         run: sudo apt-get update && sudo apt-get install -y clang
@@ -49,9 +49,8 @@ jobs:
           sarif: ${{ runner.temp }}/action-conform.sarif
           artifact-name: mcpcheck-selftest-conform
 
-      - name: Run action (fuzz crash, expected exit 1)
+      - name: Run action (fuzz crash, soft-fail records exit-code 1)
         id: fuzz
-        continue-on-error: true
         uses: ./
         with:
           command: fuzz
@@ -60,9 +59,12 @@ jobs:
           junit: ${{ runner.temp }}/action-fuzz.xml
           sarif: ${{ runner.temp }}/action-fuzz.sarif
           artifact-name: mcpcheck-selftest-fuzz
+          fail-on-finding: 'false'
 
-      - name: Assert fuzz exit code 1 propagated
-        if: steps.fuzz.outcome != 'failure'
+      - name: Assert fuzz finding exit-code output and reports
         run: |
-          echo "expected the fuzz action step to fail with exit code 1" >&2
-          exit 1
+          test "${{ steps.fuzz.outputs.exit-code }}" = "1"
+          test -s "${{ runner.temp }}/action-fuzz.xml"
+          test -s "${{ runner.temp }}/action-fuzz.sarif"
+          grep -q 'failures="1"' "${{ runner.temp }}/action-fuzz.xml"
+          grep -q '"ruleId":"fuzz/crash"' "${{ runner.temp }}/action-fuzz.sarif"

@@ -74,7 +74,9 @@ Exit codes: `0` pass, `1` finding (replay divergence, failed check, or fuzz find
 
 The root [`action.yml`](action.yml) builds `mcpcheck` from this repository with Blood
 `0.0.25` (or uses a supplied `mcpcheck-bin`), runs the requested subcommand against the exact
-server argv, uploads JUnit/SARIF artifacts, and propagates the exit code.
+server argv, uploads JUnit/SARIF artifacts, and propagates the exit code. Set
+`fail-on-finding: 'false'` to succeed on findings while still exposing the `exit-code` output
+and uploading reports.
 
 ```yaml
 - uses: adrianpuiu/typed_lang@main
